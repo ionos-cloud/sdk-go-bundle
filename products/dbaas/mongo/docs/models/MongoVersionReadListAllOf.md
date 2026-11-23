@@ -8,12 +8,13 @@
 |**Type** | **string** | The type of the resource. | |
 |**Href** | **string** | The URL of the list of MongoVersion resources. | |
 |**Items** | Pointer to [**[]MongoVersionRead**](MongoVersionRead.md) | The list of MongoVersion resources. | [optional] |
+|**Total** | **int32** | Total elements available in the pagination.  It can be used, for example, to display the total number of elements in a table.  | [readonly] |
 
 ## Methods
 
 ### NewMongoVersionReadListAllOf
 
-`func NewMongoVersionReadListAllOf(id string, type_ string, href string, ) *MongoVersionReadListAllOf`
+`func NewMongoVersionReadListAllOf(id string, type_ string, href string, total int32, ) *MongoVersionReadListAllOf`
 
 NewMongoVersionReadListAllOf instantiates a new MongoVersionReadListAllOf object
 This constructor will assign default values to properties that have it defined,
@@ -112,5 +113,25 @@ SetItems sets Items field to given value.
 `func (o *MongoVersionReadListAllOf) HasItems() bool`
 
 HasItems returns a boolean if a field has been set.
+
+### GetTotal
+
+`func (o *MongoVersionReadListAllOf) GetTotal() int32`
+
+GetTotal returns the Total field if non-nil, zero value otherwise.
+
+### GetTotalOk
+
+`func (o *MongoVersionReadListAllOf) GetTotalOk() (*int32, bool)`
+
+GetTotalOk returns a tuple with the Total field if it's non-nil, zero value otherwise
+and a boolean to check if the value has been set.
+
+### SetTotal
+
+`func (o *MongoVersionReadListAllOf) SetTotal(v int32)`
+
+SetTotal sets Total field to given value.
+
 
 

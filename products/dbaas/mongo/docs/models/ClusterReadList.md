@@ -8,6 +8,7 @@
 |**Type** | **string** | The type of the resource. | |
 |**Href** | **string** | The URL of the list of Cluster resources. | |
 |**Items** | Pointer to [**[]ClusterRead**](ClusterRead.md) | The list of Cluster resources. | [optional] |
+|**Total** | **int32** | Total elements available in the pagination.  It can be used, for example, to display the total number of elements in a table.  | [readonly] |
 |**Offset** | **int32** | The offset specified in the request (if none was specified, the default offset is 0).  | [readonly] |
 |**Limit** | **int32** | The limit specified in the request (if none was specified, use the endpoint&#39;s default pagination limit).  | [readonly] |
 |**Links** | [**Links**](Links.md) |  | |
@@ -16,7 +17,7 @@
 
 ### NewClusterReadList
 
-`func NewClusterReadList(id string, type_ string, href string, offset int32, limit int32, links Links, ) *ClusterReadList`
+`func NewClusterReadList(id string, type_ string, href string, total int32, offset int32, limit int32, links Links, ) *ClusterReadList`
 
 NewClusterReadList instantiates a new ClusterReadList object
 This constructor will assign default values to properties that have it defined,
@@ -115,6 +116,26 @@ SetItems sets Items field to given value.
 `func (o *ClusterReadList) HasItems() bool`
 
 HasItems returns a boolean if a field has been set.
+
+### GetTotal
+
+`func (o *ClusterReadList) GetTotal() int32`
+
+GetTotal returns the Total field if non-nil, zero value otherwise.
+
+### GetTotalOk
+
+`func (o *ClusterReadList) GetTotalOk() (*int32, bool)`
+
+GetTotalOk returns a tuple with the Total field if it's non-nil, zero value otherwise
+and a boolean to check if the value has been set.
+
+### SetTotal
+
+`func (o *ClusterReadList) SetTotal(v int32)`
+
+SetTotal sets Total field to given value.
+
 
 ### GetOffset
 

@@ -8,12 +8,13 @@
 |**Type** | **string** | The type of the resource. | |
 |**Href** | **string** | The URL of the list of Snapshot resources. | |
 |**Items** | Pointer to [**[]SnapshotRead**](SnapshotRead.md) | The list of Snapshot resources. | [optional] |
+|**Total** | **int32** | Total elements available in the pagination.  It can be used, for example, to display the total number of elements in a table.  | [readonly] |
 
 ## Methods
 
 ### NewSnapshotReadListAllOf
 
-`func NewSnapshotReadListAllOf(id string, type_ string, href string, ) *SnapshotReadListAllOf`
+`func NewSnapshotReadListAllOf(id string, type_ string, href string, total int32, ) *SnapshotReadListAllOf`
 
 NewSnapshotReadListAllOf instantiates a new SnapshotReadListAllOf object
 This constructor will assign default values to properties that have it defined,
@@ -112,5 +113,25 @@ SetItems sets Items field to given value.
 `func (o *SnapshotReadListAllOf) HasItems() bool`
 
 HasItems returns a boolean if a field has been set.
+
+### GetTotal
+
+`func (o *SnapshotReadListAllOf) GetTotal() int32`
+
+GetTotal returns the Total field if non-nil, zero value otherwise.
+
+### GetTotalOk
+
+`func (o *SnapshotReadListAllOf) GetTotalOk() (*int32, bool)`
+
+GetTotalOk returns a tuple with the Total field if it's non-nil, zero value otherwise
+and a boolean to check if the value has been set.
+
+### SetTotal
+
+`func (o *SnapshotReadListAllOf) SetTotal(v int32)`
+
+SetTotal sets Total field to given value.
+
 
 

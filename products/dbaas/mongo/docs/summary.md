@@ -58,3 +58,4 @@
 * [SnapshotRead](models/SnapshotRead.md)
 * [SnapshotReadList](models/SnapshotReadList.md)
 * [SnapshotReadListAllOf](models/SnapshotReadListAllOf.md)
+* [SnapshotRetentionDays](models/SnapshotRetentionDays.md)

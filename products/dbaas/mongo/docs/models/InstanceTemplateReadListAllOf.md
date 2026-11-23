@@ -8,12 +8,13 @@
 |**Type** | **string** | The type of the resource. | |
 |**Href** | **string** | The URL of the list of InstanceTemplate resources. | |
 |**Items** | Pointer to [**[]InstanceTemplateRead**](InstanceTemplateRead.md) | The list of InstanceTemplate resources. | [optional] |
+|**Total** | **int32** | Total elements available in the pagination.  It can be used, for example, to display the total number of elements in a table.  | [readonly] |
 
 ## Methods
 
 ### NewInstanceTemplateReadListAllOf
 
-`func NewInstanceTemplateReadListAllOf(id string, type_ string, href string, ) *InstanceTemplateReadListAllOf`
+`func NewInstanceTemplateReadListAllOf(id string, type_ string, href string, total int32, ) *InstanceTemplateReadListAllOf`
 
 NewInstanceTemplateReadListAllOf instantiates a new InstanceTemplateReadListAllOf object
 This constructor will assign default values to properties that have it defined,
@@ -112,5 +113,25 @@ SetItems sets Items field to given value.
 `func (o *InstanceTemplateReadListAllOf) HasItems() bool`
 
 HasItems returns a boolean if a field has been set.
+
+### GetTotal
+
+`func (o *InstanceTemplateReadListAllOf) GetTotal() int32`
+
+GetTotal returns the Total field if non-nil, zero value otherwise.
+
+### GetTotalOk
+
+`func (o *InstanceTemplateReadListAllOf) GetTotalOk() (*int32, bool)`
+
+GetTotalOk returns a tuple with the Total field if it's non-nil, zero value otherwise
+and a boolean to check if the value has been set.
+
+### SetTotal
+
+`func (o *InstanceTemplateReadListAllOf) SetTotal(v int32)`
+
+SetTotal sets Total field to given value.
+
 
 

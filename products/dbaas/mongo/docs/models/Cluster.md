@@ -14,7 +14,6 @@
 |**Edition** | [**MongoEdition**](MongoEdition.md) |  | |
 |**Sharding** | Pointer to [**MongoSharding**](MongoSharding.md) |  | [optional] |
 |**Instances** | [**InstanceConfiguration**](InstanceConfiguration.md) |  | |
-|**BiConnectorEnabled** | Pointer to **bool** | A flag to enable or disable the MongoDB BI Connector for this cluster. Can only be enabled if the MongoDB edition is ENTERPRISE. When enabled, the BI Connector is reachable over the MySQL wire protocol at host &#x60;bi-connect.&lt;mongo-host&gt;&#x60; on the fixed port &#x60;27015&#x60; (for example, &#x60;bi-connect.m-12abd343.mongodb.gb-bhx.ionoscloud.com:27015&#x60;).  | [optional] [default to false]|
 |**LogsEnabled** | Pointer to **bool** | Allows or disallows the collection and reporting of logs for this cluster&#39;s observability. If the observability service is not activated on the contract, this setting is accepted but has no effect; log collection will not be enabled until the observability service is activated.  | [optional] [default to false]|
 |**MetricsEnabled** | Pointer to **bool** | Allows or disallows the collection and reporting of metrics for this cluster&#39;s observability. If the observability service is not activated on the contract, this setting is accepted but has no effect; metric collection will not be enabled until the observability service is activated.  | [optional] [default to false]|
 |**Snapshot** | [**ClusterSnapshot**](ClusterSnapshot.md) |  | |
@@ -259,31 +258,6 @@ and a boolean to check if the value has been set.
 
 SetInstances sets Instances field to given value.
 
-
-### GetBiConnectorEnabled
-
-`func (o *Cluster) GetBiConnectorEnabled() bool`
-
-GetBiConnectorEnabled returns the BiConnectorEnabled field if non-nil, zero value otherwise.
-
-### GetBiConnectorEnabledOk
-
-`func (o *Cluster) GetBiConnectorEnabledOk() (*bool, bool)`
-
-GetBiConnectorEnabledOk returns a tuple with the BiConnectorEnabled field if it's non-nil, zero value otherwise
-and a boolean to check if the value has been set.
-
-### SetBiConnectorEnabled
-
-`func (o *Cluster) SetBiConnectorEnabled(v bool)`
-
-SetBiConnectorEnabled sets BiConnectorEnabled field to given value.
-
-### HasBiConnectorEnabled
-
-`func (o *Cluster) HasBiConnectorEnabled() bool`
-
-HasBiConnectorEnabled returns a boolean if a field has been set.
 
 ### GetLogsEnabled
 

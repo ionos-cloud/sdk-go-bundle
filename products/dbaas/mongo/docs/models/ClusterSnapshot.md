@@ -5,13 +5,13 @@
 |Name | Type | Description | Notes|
 |------------ | ------------- | ------------- | -------------|
 |**Location** | **string** | The Object Storage location where the snapshots will be created. For added data safety, use a different location than the cluster.  | |
-|**RetentionDays** | **int32** | Configures how many days cluster snapshots are retained before being automatically deleted. Reducing this value purges existing snapshots that fall outside the new retention window.  | |
+|**RetentionDays** | [**SnapshotRetentionDays**](SnapshotRetentionDays.md) |  | |
 
 ## Methods
 
 ### NewClusterSnapshot
 
-`func NewClusterSnapshot(location string, retentionDays int32, ) *ClusterSnapshot`
+`func NewClusterSnapshot(location string, retentionDays SnapshotRetentionDays, ) *ClusterSnapshot`
 
 NewClusterSnapshot instantiates a new ClusterSnapshot object
 This constructor will assign default values to properties that have it defined,
@@ -48,20 +48,20 @@ SetLocation sets Location field to given value.
 
 ### GetRetentionDays
 
-`func (o *ClusterSnapshot) GetRetentionDays() int32`
+`func (o *ClusterSnapshot) GetRetentionDays() SnapshotRetentionDays`
 
 GetRetentionDays returns the RetentionDays field if non-nil, zero value otherwise.
 
 ### GetRetentionDaysOk
 
-`func (o *ClusterSnapshot) GetRetentionDaysOk() (*int32, bool)`
+`func (o *ClusterSnapshot) GetRetentionDaysOk() (*SnapshotRetentionDays, bool)`
 
 GetRetentionDaysOk returns a tuple with the RetentionDays field if it's non-nil, zero value otherwise
 and a boolean to check if the value has been set.
 
 ### SetRetentionDays
 
-`func (o *ClusterSnapshot) SetRetentionDays(v int32)`
+`func (o *ClusterSnapshot) SetRetentionDays(v SnapshotRetentionDays)`
 
 SetRetentionDays sets RetentionDays field to given value.
 

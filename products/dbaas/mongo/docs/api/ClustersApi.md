@@ -248,7 +248,7 @@ import (
 )
 
 func main() {
-    clusterCreate := *openapiclient.NewClusterCreate(openapiclient.ClusterCreate_properties{BusinessClusterCreate: openapiclient.NewBusinessClusterCreate("cms-prod", "7", *openapiclient.NewMongoClusterConnection("5a029f4a-72e5-11ec-90d6-0242ac120003", "2", []string{"192.168.2.101/24"}), *openapiclient.NewMaintenanceWindow("59459", openapiclient.DayOfTheWeek("Sunday")), *openapiclient.NewMongoUser("my_db_user", "my_database"), openapiclient.MongoEdition("ENTERPRISE"), "dcd31531-3ac8-11eb-9feb-046c59cc737e", int32(3), *openapiclient.NewClusterSnapshot("eu-south-2", int32(90)))}) // ClusterCreate | Cluster to create.
+    clusterCreate := *openapiclient.NewClusterCreate(openapiclient.ClusterCreate_properties{BusinessClusterCreate: openapiclient.NewBusinessClusterCreate("cms-prod", "7", *openapiclient.NewMongoClusterConnection("5a029f4a-72e5-11ec-90d6-0242ac120003", "2", []string{"192.168.2.5/24"}), *openapiclient.NewMaintenanceWindow("59459", openapiclient.DayOfTheWeek("Sunday")), *openapiclient.NewMongoUser("my_db_user", "my_database"), openapiclient.MongoEdition("ENTERPRISE"), "dcd31531-3ac8-11eb-9feb-046c59cc737e", int32(3), *openapiclient.NewClusterSnapshot("eu-south-2", openapiclient.SnapshotRetentionDays(3)))}) // ClusterCreate | Cluster to create.
 
     configuration := shared.NewConfiguration("USERNAME", "PASSWORD", "TOKEN", "HOST_URL")
     apiClient := mongo.NewAPIClient(configuration)
@@ -314,7 +314,7 @@ import (
 
 func main() {
     clusterId := "e69b22a5-8fee-56b1-b6fb-4a07e4205ead" // string | The ID (UUID) of the Cluster.
-    clusterEnsure := *openapiclient.NewClusterEnsure("e69b22a5-8fee-56b1-b6fb-4a07e4205ead", openapiclient.Cluster{BusinessCluster: openapiclient.NewBusinessCluster("cms-prod", "7", *openapiclient.NewMongoClusterConnection("5a029f4a-72e5-11ec-90d6-0242ac120003", "2", []string{"192.168.2.101/24"}), *openapiclient.NewMaintenanceWindow("59459", openapiclient.DayOfTheWeek("Sunday")), openapiclient.MongoEdition("ENTERPRISE"), "dcd31531-3ac8-11eb-9feb-046c59cc737e", int32(3), *openapiclient.NewClusterSnapshot("eu-south-2", int32(90)))}) // ClusterEnsure | update Cluster
+    clusterEnsure := *openapiclient.NewClusterEnsure("e69b22a5-8fee-56b1-b6fb-4a07e4205ead", openapiclient.Cluster{BusinessCluster: openapiclient.NewBusinessCluster("cms-prod", "7", *openapiclient.NewMongoClusterConnection("5a029f4a-72e5-11ec-90d6-0242ac120003", "2", []string{"192.168.2.5/24"}), *openapiclient.NewMaintenanceWindow("59459", openapiclient.DayOfTheWeek("Sunday")), openapiclient.MongoEdition("ENTERPRISE"), "dcd31531-3ac8-11eb-9feb-046c59cc737e", int32(3), *openapiclient.NewClusterSnapshot("eu-south-2", openapiclient.SnapshotRetentionDays(3)))}) // ClusterEnsure | update Cluster
 
     configuration := shared.NewConfiguration("USERNAME", "PASSWORD", "TOKEN", "HOST_URL")
     apiClient := mongo.NewAPIClient(configuration)

@@ -5,6 +5,8 @@
 |Name | Type | Description | Notes|
 |------------ | ------------- | ------------- | -------------|
 |**Version** | Pointer to **string** | The MongoDB version for the cluster. Use GET /versions to retrieve the list of supported versions and their available upgrade paths.  | [optional] |
+|**CreationFreezeDate** | Pointer to [**time.Time**](time.Time.md) | Creation freeze date. | [optional] |
+|**DeprecationDate** | Pointer to [**time.Time**](time.Time.md) | Deprecation date. | [optional] |
 |**Status** | Pointer to **string** | The support status of the version. | [optional] |
 |**Comment** | Pointer to **string** | Additional information about the version status. | [optional] |
 |**CanUpgradeTo** | Pointer to **[]string** | List of versions this version can be upgraded to. Only versions listed here are valid upgrade targets when updating the version field via PUT. Downgrades are not supported. | [optional] |
@@ -52,6 +54,56 @@ SetVersion sets Version field to given value.
 `func (o *MongoVersion) HasVersion() bool`
 
 HasVersion returns a boolean if a field has been set.
+
+### GetCreationFreezeDate
+
+`func (o *MongoVersion) GetCreationFreezeDate() time.Time`
+
+GetCreationFreezeDate returns the CreationFreezeDate field if non-nil, zero value otherwise.
+
+### GetCreationFreezeDateOk
+
+`func (o *MongoVersion) GetCreationFreezeDateOk() (*time.Time, bool)`
+
+GetCreationFreezeDateOk returns a tuple with the CreationFreezeDate field if it's non-nil, zero value otherwise
+and a boolean to check if the value has been set.
+
+### SetCreationFreezeDate
+
+`func (o *MongoVersion) SetCreationFreezeDate(v time.Time)`
+
+SetCreationFreezeDate sets CreationFreezeDate field to given value.
+
+### HasCreationFreezeDate
+
+`func (o *MongoVersion) HasCreationFreezeDate() bool`
+
+HasCreationFreezeDate returns a boolean if a field has been set.
+
+### GetDeprecationDate
+
+`func (o *MongoVersion) GetDeprecationDate() time.Time`
+
+GetDeprecationDate returns the DeprecationDate field if non-nil, zero value otherwise.
+
+### GetDeprecationDateOk
+
+`func (o *MongoVersion) GetDeprecationDateOk() (*time.Time, bool)`
+
+GetDeprecationDateOk returns a tuple with the DeprecationDate field if it's non-nil, zero value otherwise
+and a boolean to check if the value has been set.
+
+### SetDeprecationDate
+
+`func (o *MongoVersion) SetDeprecationDate(v time.Time)`
+
+SetDeprecationDate sets DeprecationDate field to given value.
+
+### HasDeprecationDate
+
+`func (o *MongoVersion) HasDeprecationDate() bool`
+
+HasDeprecationDate returns a boolean if a field has been set.
 
 ### GetStatus
 
