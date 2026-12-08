@@ -3,24 +3,43 @@
 package retry
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httputil"
 	"time"
 
 	"github.com/ionos-cloud/sdk-go-bundle/shared"
+	"github.com/ionos-cloud/sdk-go-bundle/shared/errclass"
 )
 
 // DoWithApplicationRetry executes an HTTP request with application-level retry
 // logic. This is the shared equivalent of the per-product callAPI method.
 //
 // Retry behaviour:
-//   - 502/503/504: retries with backoff (skips POST)
-//   - 429: retries honoring Retry-After header, falls back to waitTime
+//   - 502/503/504: retries with backoff (skips POST, whose outcome is unknown)
+//   - 429: retries honoring Retry-After header, falls back to backoff
+//   - 4xx whose error code errclass classifies as ShortRetry (races, concurrent
+//     transactions): retries with backoff, POST included, because the request
+//     was rejected and not applied
 //   - Other status codes or transport errors: returns immediately
 //   - Respects context cancellation during backoff
+//
+// Backoff is exponential with full jitter: before retry n (starting at 0) it
+// sleeps a random duration in [0, min(MaxWaitTime, WaitTime*2^n)). A
+// Retry-After header replaces the computed backoff and is capped at MaxWaitTime.
+// Configuration.MaxRetries is the total number of attempts.
+//
+// Every retry also takes from Configuration.RetryBudget, which is shared by all
+// calls using the configuration and refilled by successful calls. When it is
+// empty the last response is returned without retrying, so a failing backend
+// does not get MaxRetries times the traffic. A nil budget allows every retry.
+//
+// Each attempt's context is marked with shared.WithRetryAttempt, so transports
+// such as failmemory can tell retries apart from new calls.
 //
 // # Interaction with RoundTripper
 //
@@ -43,41 +62,40 @@ func DoWithApplicationRetry(
 		return nil, 0, errors.New("nil configuration")
 	}
 
-	var resp *http.Response
-	var httpRequestTime time.Duration
-	var err error
-
-	for attempt := range cfg.MaxRetries {
-		resp, httpRequestTime, err = doRetryAttempt(cfg, request)
+	maxAttempts := max(cfg.MaxRetries, 1)
+	for attempt := 0; ; attempt++ {
+		resp, httpRequestTime, err := doRetryAttempt(cfg, request, attempt)
 		if err != nil {
 			return resp, httpRequestTime, err
 		}
 		shared.SdkLogger.Printf("\n try no: %d\n", attempt)
 		logResponse(resp)
 
-		backoffTime, retryErr := retryBackoff(resp, request.Method, cfg.WaitTime)
+		backoffTime, retryErr := retryBackoff(resp, request.Method, cfg, attempt)
 		if retryErr != nil {
 			return resp, httpRequestTime, retryErr
 		}
 		if backoffTime < 0 {
-			return resp, httpRequestTime, err
+			if resp.StatusCode < http.StatusBadRequest {
+				cfg.RetryBudget.OnSuccess()
+			}
+			return resp, httpRequestTime, nil
 		}
 
-		if attempt == cfg.MaxRetries-1 {
+		if attempt >= maxAttempts-1 {
 			shared.LogDebug(" Number of maximum retries exceeded (%d retries)\n", cfg.MaxRetries)
-			return resp, httpRequestTime, err
+			return resp, httpRequestTime, nil
+		}
+		if !cfg.RetryBudget.TryAcquire() {
+			shared.LogDebug(" Retry budget exhausted, not retrying (status %d)\n", resp.StatusCode)
+			return resp, httpRequestTime, nil
 		}
 
 		// Drain body before retrying so the connection can be reused.
 		drainBody(resp)
 
-		if backoffTime > cfg.MaxWaitTime {
-			backoffTime = cfg.MaxWaitTime
-		}
-		BackOff(request.Context(), backoffTime)
+		BackOff(request.Context(), min(backoffTime, max(cfg.MaxWaitTime, 0)))
 	}
-
-	return resp, httpRequestTime, err
 }
 
 func CloneRequestForRetry(req *http.Request) (*http.Request, error) {
@@ -96,8 +114,9 @@ func CloneRequestForRetry(req *http.Request) (*http.Request, error) {
 }
 
 // doRetryAttempt clones the request, executes it, and returns the response.
-func doRetryAttempt(cfg *shared.Configuration, request *http.Request) (*http.Response, time.Duration, error) {
-	clonedRequest, cloneErr := CloneRequestForRetry(request)
+func doRetryAttempt(cfg *shared.Configuration, request *http.Request, attempt int) (*http.Response, time.Duration, error) {
+	clonedRequest, cloneErr := CloneRequestForRetry(
+		request.WithContext(shared.WithRetryAttempt(request.Context(), attempt)))
 	if cloneErr != nil {
 		return nil, 0, cloneErr
 	}
@@ -112,10 +131,10 @@ func doRetryAttempt(cfg *shared.Configuration, request *http.Request) (*http.Res
 	return resp, httpRequestTime, err
 }
 
-// retryBackoff determines the backoff duration based on the response status
-// code. It returns a negative duration if the request should not be retried,
-// or a non-nil error if parsing the Retry-After header fails on 429 responses.
-func retryBackoff(resp *http.Response, method string, waitTime time.Duration) (time.Duration, error) {
+// retryBackoff determines the backoff duration based on the response. It
+// returns a negative duration if the request should not be retried, or a
+// non-nil error if parsing the Retry-After header fails on 429 responses.
+func retryBackoff(resp *http.Response, method string, cfg *shared.Configuration, attempt int) (time.Duration, error) {
 	switch resp.StatusCode {
 	case http.StatusServiceUnavailable,
 		http.StatusGatewayTimeout,
@@ -123,22 +142,68 @@ func retryBackoff(resp *http.Response, method string, waitTime time.Duration) (t
 		if method == http.MethodPost {
 			return -1, nil
 		}
-		return waitTime, nil
+		if d, ok := errclass.RetryAfterHeader(shared.NewAPIResponse(resp)); ok {
+			return d, nil
+		}
+		return FullJitter(cfg.WaitTime, cfg.MaxWaitTime, attempt), nil
 
 	case http.StatusTooManyRequests:
-		return parseTooManyRequestsBackoff(resp, waitTime)
+		return parseTooManyRequestsBackoff(resp, FullJitter(cfg.WaitTime, cfg.MaxWaitTime, attempt))
 
 	default:
+		if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError &&
+			isShortRetry(resp) {
+			return FullJitter(cfg.WaitTime, cfg.MaxWaitTime, attempt), nil
+		}
 		return -1, nil
 	}
 }
 
+// randFloat64 is replaced in tests.
+var randFloat64 = rand.Float64
+
+// FullJitter returns a random duration in [0, min(maxWait, base*2^attempt)),
+// the "full jitter" exponential backoff. It returns 0 when base or maxWait is
+// not positive.
+func FullJitter(base, maxWait time.Duration, attempt int) time.Duration {
+	if base <= 0 || maxWait <= 0 {
+		return 0
+	}
+	ceiling := base
+	for i := 0; i < attempt && ceiling < maxWait; i++ {
+		ceiling *= 2
+	}
+	ceiling = min(ceiling, maxWait)
+	return time.Duration(randFloat64() * float64(ceiling))
+}
+
+// maxPeekBytes bounds how much of an error body is read to find its code.
+const maxPeekBytes = 64 << 10
+
+// isShortRetry reports whether the error body of resp carries a code that
+// errclass classifies as ShortRetry. The body is restored for the caller.
+func isShortRetry(resp *http.Response) bool {
+	if resp.Body == nil {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPeekBytes))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+	if err != nil || len(body) == 0 {
+		return false
+	}
+	apiErr := shared.NewGenericOpenAPIError(resp.Status, body, nil, resp.StatusCode)
+	return errclass.ClassifyResponse(apiErr, shared.NewAPIResponse(resp)).Class == errclass.ShortRetry
+}
+
 // parseTooManyRequestsBackoff reads the Retry-After header to determine
-// the backoff duration, falling back to waitTime if the header is absent.
-func parseTooManyRequestsBackoff(resp *http.Response, waitTime time.Duration) (time.Duration, error) {
+// the backoff duration, falling back to fallback if the header is absent.
+func parseTooManyRequestsBackoff(resp *http.Response, fallback time.Duration) (time.Duration, error) {
 	retryAfterSeconds := resp.Header.Get("Retry-After")
 	if retryAfterSeconds == "" {
-		return waitTime, nil
+		return fallback, nil
 	}
 
 	retryWait, parseErr := time.ParseDuration(retryAfterSeconds + "s")
