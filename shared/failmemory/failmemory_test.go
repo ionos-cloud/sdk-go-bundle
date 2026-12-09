@@ -345,6 +345,46 @@ func TestAsyncFailureBlocksPollAndOriginalCall(t *testing.T) {
 	assert.True(t, f.sent(call{method: http.MethodGet, path: "/cloudapi/v6/requests/r2/status"}), "other request")
 }
 
+func TestRepeatedAsyncFailuresKeepCounting(t *testing.T) {
+	f := newFixture(t, Options{})
+	statusPath := func(i int) string { return fmt.Sprintf("/cloudapi/v6/requests/r%d/status", i) }
+	failed := reply{status: 200, body: `{"metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`}
+
+	// Each re-send is accepted with 202 and fails on the poll, as capacity
+	// errors usually do. The 202 must not reset the count.
+	m := time.Minute
+	var windows []time.Duration
+	for i := range 7 {
+		f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+			header: http.Header{"Location": {host + statusPath(i)}}})
+		f.be.set(http.MethodGet, statusPath(i), failed)
+		require.True(t, f.sent(createServer), "cycle %d", i)
+		require.True(t, f.sent(call{method: http.MethodGet, path: statusPath(i)}), "cycle %d", i)
+
+		be := f.backoffErr(createServer)
+		assert.Equal(t, i+1, be.Failures, "cycle %d", i)
+		w := be.Until.Sub(f.clock.Now())
+		windows = append(windows, w)
+		f.clock.Advance(w)
+	}
+	assert.Equal(t, []time.Duration{30 * time.Second, m, 2 * m, 4 * m, 8 * m, 15 * m, 15 * m}, windows)
+
+	// DONE on the next request clears the original call and restarts the count.
+	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+		header: http.Header{"Location": {host + statusPath(7)}}})
+	f.be.set(http.MethodGet, statusPath(7), reply{status: 200, body: `{"metadata":{"status":"DONE"}}`})
+	require.True(t, f.sent(createServer))
+	require.True(t, f.sent(call{method: http.MethodGet, path: statusPath(7)}))
+	assert.True(t, f.sent(createServer), "not blocked after DONE")
+
+	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+		header: http.Header{"Location": {host + statusPath(8)}}})
+	f.be.set(http.MethodGet, statusPath(8), failed)
+	require.True(t, f.sent(createServer))
+	require.True(t, f.sent(call{method: http.MethodGet, path: statusPath(8)}))
+	assert.Equal(t, 1, f.backoffErr(createServer).Failures, "count restarted after DONE")
+}
+
 func TestAsyncDoneClears(t *testing.T) {
 	f := newFixture(t, Options{})
 	statusPath := "/cloudapi/v6/requests/r1/status"

@@ -46,13 +46,20 @@
 // the poll (so a caller that keeps polling a dead request is throttled) and for
 // the original call (so re-sending it is throttled too). DONE clears both.
 //
+// The 202 itself does not clear the original call's entries: the call has only
+// been accepted, not succeeded. Clearing there would reset the failure count
+// every time the caller re-sends a call that keeps failing asynchronously, so
+// the window would never grow and the call would never be given up on.
+//
 // # Backoff window
 //
 // After the n-th consecutive failure of a key the window is d/2 + rand*d/2 with
 // d = min(Policy.Max, Policy.Base*2^(n-1)), never longer than
 // Options.MaxWindow (15 minutes by default). A Retry-After header longer than
-// that window extends it, up to MaxWindow. Any successful call on the same
-// (contract, VDC, operation) clears its entries. After Policy.GiveUpAfter of
+// that window extends it, up to MaxWindow. A successful call on the same
+// (contract, VDC, operation) clears its entries, except an accepted
+// asynchronous one, whose entries are cleared when its request reaches DONE
+// (see above). After Policy.GiveUpAfter of
 // consecutive failures the BackoffError reports GaveUp and errclass.Terminal;
 // the memory still lets one call through per window so recovery is noticed.
 //
@@ -61,6 +68,13 @@
 // Requests whose context is marked as an in-call retry attempt
 // (shared.WithRetryAttempt with n > 0) are never blocked, only recorded, so the
 // memory does not cut short retry.DoWithApplicationRetry's own retries.
+//
+// # Logging and hooks
+//
+// At the SDK's Debug log level the memory logs the first failure of a call, the
+// point where it gives up on a call, and every call it blocks. Callers that want
+// these in their own logger or metrics (for example to report give-ups as
+// warnings) can set Options.OnBlock and Options.OnGiveUp.
 package failmemory
 
 import (
@@ -74,6 +88,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -136,6 +151,18 @@ type Options struct {
 	// request IDs, each. Default DefaultMaxEntries.
 	MaxEntries int
 
+	// OnBlock, if set, is called each time the memory refuses to send a call,
+	// with the error the call fails with.
+	OnBlock func(*BackoffError)
+	// OnGiveUp, if set, is called once when a call has kept failing for longer
+	// than its class policy's GiveUpAfter. Its argument describes the
+	// remembered failure, with GaveUp set. It is called again only if the call
+	// gives up again after a success or after being forgotten.
+	OnGiveUp func(*BackoffError)
+
+	// Hooks are called synchronously, without the memory's lock held, from the
+	// goroutine sending the request. They must not block.
+
 	// Now and Rand replace time.Now and rand.Float64, for tests.
 	Now  func() time.Time
 	Rand func() float64
@@ -151,6 +178,8 @@ type Memory struct {
 	maxEntries  int
 	now         func() time.Time
 	rand        func() float64
+	onBlock     func(*BackoffError)
+	onGiveUp    func(*BackoffError)
 
 	mu       sync.Mutex
 	scopes   map[scope]map[subKey]*entry
@@ -195,6 +224,8 @@ func New(opts Options) *Memory {
 		maxEntries:  opts.MaxEntries,
 		now:         opts.Now,
 		rand:        opts.Rand,
+		onBlock:     opts.OnBlock,
+		onGiveUp:    opts.OnGiveUp,
 		scopes:      map[scope]map[subKey]*entry{},
 		requests:    map[string]origin{},
 	}
@@ -333,6 +364,19 @@ func (m *Memory) Check(req *http.Request) error {
 	if shared.RetryAttempt(req.Context()) > 0 {
 		return nil
 	}
+	be := m.check(req)
+	if be == nil {
+		return nil
+	}
+	shared.LogDebug(" failmemory: blocked %s: failed %d time(s) with %s, next attempt allowed in %s\n",
+		be.Operation, be.Failures, describeFailure(be.LastStatus, be.Code, be.Class), roundWait(be.Until.Sub(m.now())))
+	if m.onBlock != nil {
+		m.onBlock(be)
+	}
+	return be
+}
+
+func (m *Memory) check(req *http.Request) *BackoffError {
 	hash := bodyHash(req)
 
 	m.mu.Lock()
@@ -352,18 +396,22 @@ func (m *Memory) Check(req *http.Request) error {
 	if hit == nil {
 		return nil
 	}
-	shared.LogDebug(" failmemory: blocking %s until %s (code %s)\n", sc.operation, hit.until.Format(time.RFC3339), hit.code)
+	return m.backoffError(sc, hit)
+}
+
+// backoffError describes e. It must be called with m.mu held.
+func (m *Memory) backoffError(sc scope, e *entry) *BackoffError {
 	return &BackoffError{
 		Operation:    sc.operation,
 		VDC:          sc.vdc,
-		Code:         hit.code,
-		Class:        hit.class,
-		Failures:     hit.failures,
-		FirstFailure: hit.first,
-		Until:        hit.until,
-		GaveUp:       hit.gaveUp,
-		LastStatus:   hit.status,
-		LastMessage:  hit.message,
+		Code:         e.code,
+		Class:        e.class,
+		Failures:     e.failures,
+		FirstFailure: e.first,
+		Until:        e.until,
+		GaveUp:       e.gaveUp,
+		LastStatus:   e.status,
+		LastMessage:  e.message,
 		now:          m.now,
 	}
 }
@@ -392,10 +440,12 @@ func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		sc := m.scopeOf(req)
-		m.clear(sc)
-		if id != "" {
-			m.link(id, origin{scope: sc, bodyHash: hash, at: m.now()})
+		if id == "" {
+			m.clear(sc)
+			return
 		}
+		// Accepted, not done: keep counting until the request reaches DONE.
+		m.link(id, origin{scope: sc, bodyHash: hash, at: m.now()})
 	case resp.StatusCode == http.StatusNotFound:
 		return
 	default:
@@ -414,8 +464,9 @@ func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 			msg = resp.Status
 		}
 		m.mu.Lock()
-		defer m.mu.Unlock()
-		m.record(m.scopeOf(req), hash, cl, resp.StatusCode, msg)
+		gaveUp := m.record(m.scopeOf(req), hash, cl, resp.StatusCode, msg)
+		m.mu.Unlock()
+		m.notifyGiveUp(gaveUp)
 	}
 }
 
@@ -449,20 +500,35 @@ func (m *Memory) observeRequestStatus(req *http.Request, resp *http.Response) {
 			msg = "request " + id + " failed"
 		}
 		m.mu.Lock()
-		defer m.mu.Unlock()
-		m.record(m.scopeOf(req), "", cl, resp.StatusCode, msg)
+		gaveUp := m.record(m.scopeOf(req), "", cl, resp.StatusCode, msg)
 		if o, ok := m.requests[id]; ok {
 			hash := ""
 			if cl.Class == errclass.Terminal {
 				hash = o.bodyHash
 			}
-			m.record(o.scope, hash, cl, resp.StatusCode, msg)
+			if be := m.record(o.scope, hash, cl, resp.StatusCode, msg); be != nil {
+				gaveUp = append(gaveUp, be...)
+			}
 		}
+		m.mu.Unlock()
+		m.notifyGiveUp(gaveUp)
 	}
 }
 
-// record must be called with m.mu held.
-func (m *Memory) record(sc scope, hash string, cl errclass.Classification, status int, msg string) {
+// notifyGiveUp calls OnGiveUp for each give-up. It must be called without
+// m.mu held.
+func (m *Memory) notifyGiveUp(gaveUp []*BackoffError) {
+	if m.onGiveUp == nil {
+		return
+	}
+	for _, be := range gaveUp {
+		m.onGiveUp(be)
+	}
+}
+
+// record records a failure of sc and, if the memory has just given up on it,
+// returns the give-up for notifyGiveUp. It must be called with m.mu held.
+func (m *Memory) record(sc scope, hash string, cl errclass.Classification, status int, msg string) []*BackoffError {
 	now := m.now()
 	sk := subKey{code: cl.Code, bodyHash: hash}
 	entries := m.scopes[sc]
@@ -478,6 +544,7 @@ func (m *Memory) record(sc scope, hash string, cl errclass.Classification, statu
 		e = &entry{first: now}
 		entries[sk] = e
 	}
+	wasGaveUp := e.gaveUp
 	e.failures++
 	e.class, e.code, e.bodyHash = cl.Class, cl.Code, hash
 	e.last, e.status, e.message = now, status, truncate(msg, 512)
@@ -490,7 +557,20 @@ func (m *Memory) record(sc scope, hash string, cl errclass.Classification, statu
 	e.until = now.Add(d)
 	e.gaveUp = p.GiveUpAfter > 0 && now.Sub(e.first) >= p.GiveUpAfter
 
+	var gaveUp []*BackoffError
+	switch {
+	case e.gaveUp && !wasGaveUp:
+		shared.LogDebug(" failmemory: giving up on %s: failing with %s since %s (%d failures); "+
+			"letting one call through every %s\n",
+			sc.operation, describeFailure(status, e.code, e.class), e.first.Format(time.RFC3339), e.failures, roundWait(d))
+		gaveUp = []*BackoffError{m.backoffError(sc, e)}
+	case e.failures == 1:
+		shared.LogDebug(" failmemory: %s failed with %s, blocking repeats for %s\n",
+			sc.operation, describeFailure(status, e.code, e.class), roundWait(d))
+	}
+
 	m.evict(now)
+	return gaveUp
 }
 
 // window returns the jittered window after the n-th consecutive failure.
@@ -602,18 +682,58 @@ func requestStatusID(path string) string {
 // scopeOf must be called with m.mu held, because a request status poll takes
 // its VDC from the call that created the request.
 func (m *Memory) scopeOf(req *http.Request) scope {
-	path := strings.TrimSuffix(req.URL.Path, "/")
-	sc := scope{contract: contractOf(req)}
-	if loc := datacenterRe.FindStringSubmatchIndex(path); loc != nil {
-		sc.vdc = path[loc[2]:loc[3]]
-		path = path[:loc[2]] + "{datacenterId}" + path[loc[3]:]
-	} else if id := requestStatusID(path); id != "" {
-		if o, ok := m.requests[id]; ok {
-			sc.vdc = o.scope.vdc
+	vdc, path := normalizePath(req.URL.Path)
+	sc := scope{contract: contractOf(req), vdc: vdc, operation: req.Method + " " + path}
+	if vdc == "" {
+		if id := requestStatusID(path); id != "" {
+			if o, ok := m.requests[id]; ok {
+				sc.vdc = o.scope.vdc
+			}
 		}
 	}
-	sc.operation = req.Method + " " + path
 	return sc
+}
+
+// OperationOf returns the operation req is remembered under, as reported in
+// BackoffError.Operation: the method and the path without its query string or
+// trailing slash, with the datacenter ID replaced by {datacenterId}, e.g.
+// "POST /cloudapi/v6/datacenters/{datacenterId}/servers". Other IDs in the path
+// are kept.
+func OperationOf(req *http.Request) string {
+	_, path := normalizePath(req.URL.Path)
+	return req.Method + " " + path
+}
+
+// normalizePath returns the datacenter ID in path, if any, and path with it
+// replaced by {datacenterId} and without a trailing slash.
+func normalizePath(path string) (vdc, normalized string) {
+	path = strings.TrimSuffix(path, "/")
+	if loc := datacenterRe.FindStringSubmatchIndex(path); loc != nil {
+		return path[loc[2]:loc[3]], path[:loc[2]] + "{datacenterId}" + path[loc[3]:]
+	}
+	return "", path
+}
+
+// describeFailure formats a failure for the log, e.g. "409 VDC-5-110
+// (ShortRetry)", or "FAILED VDC-5-601 (BackoffThenStop)" for an asynchronous
+// request that failed.
+func describeFailure(status int, code string, class errclass.Class) string {
+	s := strconv.Itoa(status)
+	if status < http.StatusBadRequest {
+		s = "FAILED"
+	}
+	if code != "" {
+		s += " " + code
+	}
+	return s + " (" + class.String() + ")"
+}
+
+// roundWait rounds d for the log.
+func roundWait(d time.Duration) time.Duration {
+	if d >= time.Second {
+		return d.Round(100 * time.Millisecond)
+	}
+	return d.Round(time.Millisecond)
 }
 
 // contractOf identifies the contract a request is made for, without keeping
