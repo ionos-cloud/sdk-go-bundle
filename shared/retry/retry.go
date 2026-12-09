@@ -10,10 +10,12 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httputil"
+	"strconv"
 	"time"
 
 	"github.com/ionos-cloud/sdk-go-bundle/shared"
 	"github.com/ionos-cloud/sdk-go-bundle/shared/errclass"
+	"github.com/ionos-cloud/sdk-go-bundle/shared/failmemory"
 )
 
 // DoWithApplicationRetry executes an HTTP request with application-level retry
@@ -40,6 +42,15 @@ import (
 //
 // Each attempt's context is marked with shared.WithRetryAttempt, so transports
 // such as failmemory can tell retries apart from new calls.
+//
+// At the SDK's Debug log level it logs one line per retry, and one when it
+// stops retrying because of MaxRetries or the retry budget, e.g.
+//
+//	retry: POST /cloudapi/v6/datacenters/{datacenterId}/servers got 409 VDC-5-110 (ShortRetry), attempt 1/3, waiting 1.2s
+//
+// The path is logged as failmemory.OperationOf gives it: without the query
+// string, and with the datacenter ID replaced. Request and response bodies are
+// only logged at Trace.
 //
 // # Interaction with RoundTripper
 //
@@ -68,7 +79,6 @@ func DoWithApplicationRetry(
 		if err != nil {
 			return resp, httpRequestTime, err
 		}
-		shared.SdkLogger.Printf("\n try no: %d\n", attempt)
 		logResponse(resp)
 
 		backoffTime, retryErr := retryBackoff(resp, request.Method, cfg, attempt)
@@ -83,19 +93,47 @@ func DoWithApplicationRetry(
 		}
 
 		if attempt >= maxAttempts-1 {
-			shared.LogDebug(" Number of maximum retries exceeded (%d retries)\n", cfg.MaxRetries)
+			logRetry(request, resp, "attempt %d/%d, giving up: max retries reached", attempt+1, maxAttempts)
 			return resp, httpRequestTime, nil
 		}
 		if !cfg.RetryBudget.TryAcquire() {
-			shared.LogDebug(" Retry budget exhausted, not retrying (status %d)\n", resp.StatusCode)
+			logRetry(request, resp, "attempt %d/%d, giving up: retry budget exhausted", attempt+1, maxAttempts)
 			return resp, httpRequestTime, nil
 		}
+
+		wait := min(backoffTime, max(cfg.MaxWaitTime, 0))
+		logRetry(request, resp, "attempt %d/%d, waiting %s", attempt+1, maxAttempts, roundWait(wait))
 
 		// Drain body before retrying so the connection can be reused.
 		drainBody(resp)
 
-		BackOff(request.Context(), min(backoffTime, max(cfg.MaxWaitTime, 0)))
+		sleep(request.Context(), wait)
 	}
+}
+
+// logRetry logs, at Debug level, a retry decision about resp, e.g.
+// "retry: POST /cloudapi/v6/datacenters/{datacenterId}/servers got 409
+// VDC-5-110 (ShortRetry), attempt 1/3, waiting 1.2s".
+func logRetry(request *http.Request, resp *http.Response, format string, args ...any) {
+	if !shared.SdkLogLevel.Satisfies(shared.Debug) {
+		return
+	}
+	got := strconv.Itoa(resp.StatusCode)
+	cl := classifyResponse(resp)
+	if cl.Code != "" {
+		got += " " + cl.Code
+	}
+	got += " (" + cl.Class.String() + ")"
+	shared.SdkLogger.Printf(" retry: %s got %s, "+format+"\n",
+		append([]any{failmemory.OperationOf(request), got}, args...)...)
+}
+
+// roundWait rounds d for the log.
+func roundWait(d time.Duration) time.Duration {
+	if d >= time.Second {
+		return d.Round(100 * time.Millisecond)
+	}
+	return d.Round(time.Millisecond)
 }
 
 func CloneRequestForRetry(req *http.Request) (*http.Request, error) {
@@ -183,19 +221,27 @@ const maxPeekBytes = 64 << 10
 // isShortRetry reports whether the error body of resp carries a code that
 // errclass classifies as ShortRetry. The body is restored for the caller.
 func isShortRetry(resp *http.Response) bool {
-	if resp.Body == nil {
-		return false
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPeekBytes))
-	resp.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
-	if err != nil || len(body) == 0 {
-		return false
+	cl := classifyResponse(resp)
+	return cl.Source == errclass.SourceCode && cl.Class == errclass.ShortRetry
+}
+
+// classifyResponse classifies an error response by its error code, or else
+// its status. The body is restored for the caller.
+func classifyResponse(resp *http.Response) errclass.Classification {
+	var body []byte
+	if resp.Body != nil {
+		var err error
+		body, err = io.ReadAll(io.LimitReader(resp.Body, maxPeekBytes))
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+		if err != nil {
+			body = nil
+		}
 	}
 	apiErr := shared.NewGenericOpenAPIError(resp.Status, body, nil, resp.StatusCode)
-	return errclass.ClassifyResponse(apiErr, shared.NewAPIResponse(resp)).Class == errclass.ShortRetry
+	return errclass.ClassifyResponse(apiErr, shared.NewAPIResponse(resp))
 }
 
 // parseTooManyRequestsBackoff reads the Retry-After header to determine
@@ -223,17 +269,29 @@ func drainBody(resp *http.Response) {
 	}
 }
 
-// logRequest dumps the outgoing request at Debug level.
-// The Authorization header is stripped unless Trace is enabled.
+// logRequest dumps the outgoing request at Debug level. The body and the
+// Authorization header are only included at Trace level.
 func logRequest(request *http.Request) {
 	if !shared.SdkLogLevel.Satisfies(shared.Debug) {
 		return
 	}
+	trace := shared.SdkLogLevel.Satisfies(shared.Trace)
 	logReq := request.Clone(request.Context())
-	if !shared.SdkLogLevel.Satisfies(shared.Trace) {
+	if !trace {
 		logReq.Header.Del("Authorization")
 	}
-	dump, err := httputil.DumpRequestOut(logReq, true)
+	// The clone shares request's body, which the dump would consume: give it
+	// its own copy, so the request is still sent with its body.
+	if trace && request.Body != nil && request.Body != http.NoBody {
+		if request.GetBody == nil {
+			trace = false
+		} else if b, err := request.GetBody(); err == nil {
+			logReq.Body = b
+		} else {
+			trace = false
+		}
+	}
+	dump, err := httputil.DumpRequestOut(logReq, trace)
 	if err == nil {
 		shared.SdkLogger.Printf(" DumpRequestOut : %s\n", string(dump))
 	} else {
@@ -260,6 +318,11 @@ func logResponse(resp *http.Response) {
 // BackOff sleeps for the given duration and respects context cancellation.
 func BackOff(ctx context.Context, t time.Duration) {
 	shared.LogDebug(" Sleeping %s before retrying request\n", t.String())
+	sleep(ctx, t)
+}
+
+// sleep sleeps for t or until ctx is done.
+func sleep(ctx context.Context, t time.Duration) {
 	if t <= 0 {
 		return
 	}
