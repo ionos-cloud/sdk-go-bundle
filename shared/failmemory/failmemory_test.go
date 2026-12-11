@@ -741,3 +741,17 @@ func TestProbeFailureStartsNextWindow(t *testing.T) {
 	f.clock.Advance(time.Minute)
 	assert.True(t, f.sent(createServer), "next probe")
 }
+
+func TestTerminalFailureIsAboutTheQuery(t *testing.T) {
+	f := newFixture(t, Options{})
+	f.be.set(http.MethodGet, serversPath, reply{status: 422, body: errBody("VDC-5-101", "bad parameter")})
+	bad := call{method: http.MethodGet, path: serversPath + "?depth=20&pretty=true"}
+	require.True(t, f.sent(bad))
+
+	be := f.backoffErr(call{method: http.MethodGet, path: serversPath + "?pretty=true&depth=20"})
+	assert.Equal(t, "GET /cloudapi/v6/datacenters/{datacenterId}/servers", be.Operation, "the operation has no query")
+	assert.Equal(t, errclass.Terminal, be.Class, "the same query in another order is the same request")
+
+	assert.True(t, f.sent(call{method: http.MethodGet, path: serversPath + "?depth=1&pretty=true"}), "corrected query")
+	assert.True(t, f.sent(call{method: http.MethodGet, path: serversPath}), "no query")
+}

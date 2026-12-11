@@ -31,11 +31,13 @@
 // failures with unknown codes are not, so normal "not found" checks and generic
 // 5xx/429 handling are unaffected.
 //
-// For Terminal failures the key also includes a hash of the request body: a
-// rejected request says nothing about a different one, so one bad request does
-// not block valid ones on the same operation. Other classes (capacity,
-// throttling, maintenance, races) are about the target, not the request, and
-// block the operation regardless of the body.
+// For Terminal failures the key also includes a hash of the request's query
+// parameters and body: a rejected request says nothing about a different one, so
+// one bad request (an invalid body, depth or filter) does not block valid ones on
+// the same operation. The query is part of that hash only; the operation, as
+// logged and reported, never includes it. Other classes (capacity, throttling,
+// maintenance, races) are about the target, not the request, and block the
+// operation regardless of the query and body.
 //
 // # Asynchronous requests
 //
@@ -240,13 +242,13 @@ type scope struct {
 }
 
 type subKey struct {
-	code, bodyHash string
+	code, reqHash string
 }
 
 type entry struct {
 	class       errclass.Class
 	code        string
-	bodyHash    string
+	reqHash     string
 	failures    int
 	first, last time.Time
 	until       time.Time
@@ -259,8 +261,8 @@ type entry struct {
 }
 
 type origin struct {
-	scope    scope
-	bodyHash string
+	scope   scope
+	reqHash string
 	// failed is set once the request has been seen FAILED and its failure
 	// recorded, so that polling it again does not count the failure twice.
 	failed bool
@@ -427,8 +429,8 @@ func (m *Memory) check(req *http.Request) *BackoffError {
 	if !needHash {
 		return be
 	}
-	// Hash the body only when an entry depends on it, and outside the lock.
-	hash := bodyHash(req)
+	// Hash the request only when an entry depends on it, and outside the lock.
+	hash := requestHash(req)
 	be, _ = m.lookup(sc, &hash)
 	return be
 }
@@ -454,11 +456,11 @@ func (m *Memory) lookup(sc scope, hash *string) (be *BackoffError, needHash bool
 		if now.After(e.until.Add(m.forgetAfter)) {
 			continue // forgotten
 		}
-		if e.bodyHash != "" {
+		if e.reqHash != "" {
 			if hash == nil {
 				return nil, true
 			}
-			if e.bodyHash != *hash {
+			if e.reqHash != *hash {
 				continue
 			}
 		}
@@ -538,9 +540,9 @@ func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 			return
 		}
 		// Accepted, not done: keep counting until the request reaches DONE.
-		hash := bodyHash(req)
+		hash := requestHash(req)
 		m.mu.Lock()
-		m.link(id, origin{scope: sc, bodyHash: hash, at: m.now()})
+		m.link(id, origin{scope: sc, reqHash: hash, at: m.now()})
 		m.mu.Unlock()
 	case resp.StatusCode == http.StatusNotFound:
 		m.release(scopeOf(req))
@@ -554,7 +556,7 @@ func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 		}
 		var hash string
 		if cl.Class == errclass.Terminal {
-			hash = bodyHash(req)
+			hash = requestHash(req)
 		}
 		msg := errclass.BodyMessage(body)
 		if msg == "" {
@@ -614,7 +616,7 @@ func (m *Memory) observeRequestStatus(req *http.Request, resp *http.Response) {
 		}
 		hash := ""
 		if cl.Class == errclass.Terminal {
-			hash = o.bodyHash
+			hash = o.reqHash
 		}
 		gaveUp := m.record(o.scope, hash, cl, resp.StatusCode, msg)
 		m.mu.Unlock()
@@ -638,7 +640,7 @@ func (m *Memory) notifyGiveUp(gaveUp []*BackoffError) {
 func (m *Memory) record(sc scope, hash string, cl errclass.Classification, status int, msg string) []*BackoffError {
 	now := m.now()
 	m.releaseLocked(sc) // the new window replaces any probe
-	sk := subKey{code: cl.Code, bodyHash: hash}
+	sk := subKey{code: cl.Code, reqHash: hash}
 	entries := m.scopes[sc]
 	if entries == nil {
 		entries = map[subKey]*entry{}
@@ -654,7 +656,7 @@ func (m *Memory) record(sc scope, hash string, cl errclass.Classification, statu
 	}
 	wasGaveUp := e.gaveUp
 	e.failures++
-	e.class, e.code, e.bodyHash = cl.Class, cl.Code, hash
+	e.class, e.code, e.reqHash = cl.Class, cl.Code, hash
 	e.last, e.status, e.message = now, status, truncate(msg, 512)
 
 	p := m.policies[cl.Class]
@@ -870,18 +872,24 @@ func contractOf(req *http.Request) string {
 // maxBodyBytes bounds how much of a request or response body is read.
 const maxBodyBytes = 1 << 20
 
-func bodyHash(req *http.Request) string {
-	if req.GetBody == nil {
-		return ""
-	}
-	rc, err := req.GetBody()
-	if err != nil || rc == nil {
-		return ""
-	}
-	defer func() { _ = rc.Close() }()
+// requestHash fingerprints what a Terminal failure is about: req's query
+// parameters, in canonical order, and its body. It returns "" if the body cannot
+// be read, which makes the failure block the whole operation.
+func requestHash(req *http.Request) string {
 	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(rc, maxBodyBytes)); err != nil {
-		return ""
+	_, _ = io.WriteString(h, req.URL.Query().Encode()) // sorted by key
+	h.Write([]byte{0})
+	if req.GetBody != nil {
+		rc, err := req.GetBody()
+		if err != nil {
+			return ""
+		}
+		if rc != nil {
+			defer func() { _ = rc.Close() }()
+			if _, err := io.Copy(h, io.LimitReader(rc, maxBodyBytes)); err != nil {
+				return ""
+			}
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }
