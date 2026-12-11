@@ -95,12 +95,12 @@ func TestLogsAsyncFailure(t *testing.T) {
 	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
 		header: http.Header{"Location": {host + statusPath}}})
 	f.be.set(http.MethodGet, statusPath, reply{status: 200,
-		body: `{"metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`})
+		body: statusBody("FAILED", noCapacity)})
 	require.True(t, f.sent(createServer))
 	require.True(t, f.sent(call{method: http.MethodGet, path: statusPath}))
 
 	assert.Equal(t, []string{
-		" failmemory: POST /cloudapi/v6/datacenters/{datacenterId}/servers failed with FAILED VDC-5-601 (BackoffThenStop), blocking repeats for 30s",
+		" failmemory: POST /cloudapi/v6/datacenters/{datacenterId}/servers failed with FAILED " + capacityCode + " (BackoffThenStop), blocking repeats for 30s",
 	}, linesWith(buf, "blocking repeats"))
 }
 

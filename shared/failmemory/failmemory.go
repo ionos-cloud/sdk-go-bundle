@@ -395,7 +395,7 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 // Check returns a *BackoffError if req is the same call as one that failed
 // recently and its window has not passed, and nil otherwise.
 func (m *Memory) Check(req *http.Request) error {
-	if shared.RetryAttempt(req.Context()) > 0 {
+	if shared.RetryAttempt(req.Context()) > 0 || isStatusPoll(req) {
 		return nil
 	}
 	be := m.check(req)
@@ -476,8 +476,12 @@ func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 	if err != nil || resp == nil {
 		return
 	}
-	if req.Method == http.MethodGet && resp.StatusCode == http.StatusOK && requestStatusID(req.URL.Path) != "" {
-		m.observeRequestStatus(req, resp)
+	if isStatusPoll(req) {
+		// A poll is never remembered as a failure of its own; only a 200 says
+		// anything, about the call that started the request.
+		if resp.StatusCode == http.StatusOK {
+			m.observeRequestStatus(req, resp)
+		}
 		return
 	}
 	switch {
@@ -735,6 +739,11 @@ var (
 	requestStatusRe = regexp.MustCompile(`/requests/([^/]+)/status/?$`)
 )
 
+// isStatusPoll reports whether req is a poll of GET /requests/{id}/status.
+func isStatusPoll(req *http.Request) bool {
+	return req.Method == http.MethodGet && requestStatusID(req.URL.Path) != ""
+}
+
 func requestStatusID(path string) string {
 	if m := requestStatusRe.FindStringSubmatch(path); m != nil {
 		return m[1]
@@ -742,8 +751,7 @@ func requestStatusID(path string) string {
 	return ""
 }
 
-// scopeOf returns the scope req is remembered under. A request status poll has
-// no VDC: its path already names the one request it is about.
+// scopeOf returns the scope req is remembered under.
 func scopeOf(req *http.Request) scope {
 	vdc, path := normalizePath(req.URL.Path)
 	return scope{contract: contractOf(req), vdc: vdc, operation: req.Method + " " + path}

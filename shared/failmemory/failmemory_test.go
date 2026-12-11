@@ -2,6 +2,7 @@ package failmemory
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -161,14 +162,14 @@ func (f *fixture) backoffErr(c call) *BackoffError {
 // arrive: never as an HTTP error status.
 func (f *fixture) failAsync(c call, accepted int, msg string) {
 	f.t.Helper()
-	f.async(c, accepted, fmt.Sprintf(`{"metadata":{"status":"FAILED","message":%q}}`, msg))
+	f.async(c, accepted, statusBody("FAILED", msg))
 }
 
 // doneAsync sends c, which the API accepts with the given status, then polls
 // its request, which is DONE.
 func (f *fixture) doneAsync(c call, accepted int) {
 	f.t.Helper()
-	f.async(c, accepted, `{"metadata":{"status":"DONE"}}`)
+	f.async(c, accepted, statusBody("DONE", ""))
 }
 
 func (f *fixture) async(c call, accepted int, statusBody string) {
@@ -183,7 +184,24 @@ func (f *fixture) async(c call, accepted int, statusBody string) {
 		"poll blocked")
 }
 
-const noCapacity = "[VDC-5-601] no free resources"
+// capacityCode is the code capacity errors fail with; noCapacity is the message
+// a request that fails with it reports.
+const (
+	capacityCode = "VDC-5-601"
+	noCapacity   = "[" + capacityCode + "] no free resources"
+)
+
+// statusBody is the body of GET /requests/{id}/status for a request in the
+// given status, with msg as its message if it is not empty.
+func statusBody(status, msg string) string {
+	var st requestStatus
+	st.Metadata.Status, st.Metadata.Message = status, msg
+	b, err := json.Marshal(st)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
 
 func errBody(code, msg string) string {
 	return fmt.Sprintf(`{"httpStatus":422,"messages":[{"errorCode":%q,"message":%q}]}`, code, msg)
@@ -206,7 +224,7 @@ func testCapacityFailureBlocksSameOperation(t *testing.T, accepted int) {
 	be := f.backoffErr(createServer)
 	assert.Equal(t, "POST /cloudapi/v6/datacenters/{datacenterId}/servers", be.Operation)
 	assert.Equal(t, "dc1", be.VDC)
-	assert.Equal(t, "VDC-5-601", be.Code)
+	assert.Equal(t, capacityCode, be.Code)
 	assert.Equal(t, errclass.BackoffThenStop, be.Class)
 	assert.Equal(t, 1, be.Failures)
 	assert.Equal(t, http.StatusOK, be.LastStatus, "the status of the poll that reported FAILED")
@@ -214,7 +232,7 @@ func testCapacityFailureBlocksSameOperation(t *testing.T, accepted int) {
 
 	cl := errclass.Classify(fmt.Errorf("wrapped: %w", be))
 	assert.Equal(t, errclass.Classification{Class: errclass.BackoffThenStop, RetryAfter: 30 * time.Second,
-		Code: "VDC-5-601", HTTPStatus: http.StatusOK, Source: errclass.SourceFailureMemory}, cl)
+		Code: capacityCode, HTTPStatus: http.StatusOK, Source: errclass.SourceFailureMemory}, cl)
 
 	other := createServer
 	other.body = `{"properties":{"name":"b"}}`
@@ -392,7 +410,7 @@ func TestAsyncFailureBlocksOriginalCallNotPoll(t *testing.T) {
 	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
 		header: http.Header{"Location": {host + statusPath}}})
 	f.be.set(http.MethodGet, statusPath, reply{status: 200,
-		body: `{"id":"r1","metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`})
+		body: statusBody("FAILED", noCapacity)})
 
 	poll := call{method: http.MethodGet, path: statusPath}
 	require.True(t, f.sent(createServer))
@@ -401,7 +419,7 @@ func TestAsyncFailureBlocksOriginalCallNotPoll(t *testing.T) {
 	be := f.backoffErr(createServer)
 	assert.Equal(t, errclass.BackoffThenStop, be.Class)
 	assert.Equal(t, "dc1", be.VDC)
-	assert.Equal(t, "VDC-5-601", be.Code)
+	assert.Equal(t, capacityCode, be.Code)
 	assert.Equal(t, http.StatusOK, be.LastStatus)
 
 	assert.True(t, f.sent(poll), "re-polling a failed request is not blocked")
@@ -413,7 +431,7 @@ func TestRepollingFailedRequestCountsOnce(t *testing.T) {
 	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
 		header: http.Header{"Location": {host + statusPath}}})
 	f.be.set(http.MethodGet, statusPath, reply{status: 200,
-		body: `{"metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`})
+		body: statusBody("FAILED", noCapacity)})
 	poll := call{method: http.MethodGet, path: statusPath}
 	require.True(t, f.sent(createServer))
 	require.True(t, f.sent(poll))
@@ -436,13 +454,13 @@ func TestFailedRequestThatEndsDoneClears(t *testing.T) {
 	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
 		header: http.Header{"Location": {host + statusPath}}})
 	f.be.set(http.MethodGet, statusPath, reply{status: 200,
-		body: `{"metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`})
+		body: statusBody("FAILED", noCapacity)})
 	poll := call{method: http.MethodGet, path: statusPath}
 	require.True(t, f.sent(createServer))
 	require.True(t, f.sent(poll))
 	f.backoffErr(createServer)
 
-	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: `{"metadata":{"status":"DONE"}}`})
+	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: statusBody("DONE", "")})
 	require.True(t, f.sent(poll))
 	assert.Equal(t, 0, f.mem.Len())
 	assert.True(t, f.sent(createServer), "not blocked once the request is DONE")
@@ -458,7 +476,7 @@ func TestExpiredLinkIsIgnored(t *testing.T) {
 
 	// A current failure is not cleared by the old request's DONE.
 	f.failAsync(createServer, http.StatusAccepted, noCapacity)
-	f.be.set(http.MethodGet, oldPath, reply{status: 200, body: `{"metadata":{"status":"DONE"}}`})
+	f.be.set(http.MethodGet, oldPath, reply{status: 200, body: statusBody("DONE", "")})
 	require.True(t, f.sent(call{method: http.MethodGet, path: oldPath}))
 	assert.Equal(t, 1, f.backoffErr(createServer).Failures)
 
@@ -469,16 +487,35 @@ func TestExpiredLinkIsIgnored(t *testing.T) {
 	require.True(t, f.sent(createServer))
 	f.clock.Advance(time.Hour + time.Second)
 	f.be.set(http.MethodGet, "/cloudapi/v6/requests/old2/status", reply{status: 200,
-		body: `{"metadata":{"status":"FAILED","message":"` + noCapacity + `"}}`})
+		body: statusBody("FAILED", noCapacity)})
 	require.True(t, f.sent(call{method: http.MethodGet, path: "/cloudapi/v6/requests/old2/status"}))
 	assert.True(t, f.sent(createServer))
+}
+
+func TestPollErrorIsNotRemembered(t *testing.T) {
+	f := newFixture(t, Options{})
+	statusPath := "/cloudapi/v6/requests/r1/status"
+	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+		header: http.Header{"Location": {host + statusPath}}})
+	require.True(t, f.sent(createServer))
+
+	f.be.set(http.MethodGet, statusPath, reply{status: 503, body: errBody("VDC-5-10", "maintenance")})
+	poll := call{method: http.MethodGet, path: statusPath}
+	require.True(t, f.sent(poll))
+	assert.True(t, f.sent(poll), "a poll is never blocked")
+	assert.Equal(t, 0, f.mem.Len())
+
+	// The request is still linked: its FAILED is counted for the original call.
+	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: statusBody("FAILED", noCapacity)})
+	require.True(t, f.sent(poll))
+	assert.Equal(t, 1, f.backoffErr(createServer).Failures)
 }
 
 func TestUnlinkedAsyncFailureIsNotRemembered(t *testing.T) {
 	f := newFixture(t, Options{})
 	statusPath := "/cloudapi/v6/requests/unknown/status"
 	f.be.set(http.MethodGet, statusPath, reply{status: 200,
-		body: `{"metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`})
+		body: statusBody("FAILED", noCapacity)})
 	poll := call{method: http.MethodGet, path: statusPath}
 	require.True(t, f.sent(poll))
 	require.True(t, f.sent(poll))
@@ -488,7 +525,7 @@ func TestUnlinkedAsyncFailureIsNotRemembered(t *testing.T) {
 func TestRepeatedAsyncFailuresKeepCounting(t *testing.T) {
 	f := newFixture(t, Options{})
 	statusPath := func(i int) string { return fmt.Sprintf("/cloudapi/v6/requests/r%d/status", i) }
-	failed := reply{status: 200, body: `{"metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`}
+	failed := reply{status: 200, body: statusBody("FAILED", noCapacity)}
 
 	// Each re-send is accepted with 202 and fails on the poll, as capacity
 	// errors usually do. The 202 must not reset the count.
@@ -512,7 +549,7 @@ func TestRepeatedAsyncFailuresKeepCounting(t *testing.T) {
 	// DONE on the next request clears the original call and restarts the count.
 	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
 		header: http.Header{"Location": {host + statusPath(7)}}})
-	f.be.set(http.MethodGet, statusPath(7), reply{status: 200, body: `{"metadata":{"status":"DONE"}}`})
+	f.be.set(http.MethodGet, statusPath(7), reply{status: 200, body: statusBody("DONE", "")})
 	require.True(t, f.sent(createServer))
 	require.True(t, f.sent(call{method: http.MethodGet, path: statusPath(7)}))
 	assert.True(t, f.sent(createServer), "not blocked after DONE")
@@ -530,11 +567,11 @@ func TestAsyncDoneClears(t *testing.T) {
 	statusPath := "/cloudapi/v6/requests/r1/status"
 	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
 		header: http.Header{"Location": {host + statusPath}}})
-	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: `{"metadata":{"status":"RUNNING"}}`})
+	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: statusBody("RUNNING", "")})
 	require.True(t, f.sent(createServer))
 	require.True(t, f.sent(call{method: http.MethodGet, path: statusPath}))
 
-	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: `{"metadata":{"status":"FAILED","message":"Unknown error"}}`})
+	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: statusBody("FAILED", "Unknown error")})
 	require.True(t, f.sent(call{method: http.MethodGet, path: statusPath}))
 	be := f.backoffErr(createServer)
 	assert.Equal(t, errclass.Retry, be.Class, "async failure without a known code is still remembered")
@@ -594,7 +631,7 @@ func TestResponseBodyStaysReadable(t *testing.T) {
 		"error response": {http.MethodPost, serversPath,
 			reply{status: 422, body: errBody("VDC-5-101", "bad parameter")}, false},
 		"FAILED request status": {http.MethodGet, statusPath,
-			reply{status: 200, body: `{"metadata":{"status":"FAILED","message":"` + noCapacity + `"}}`}, true},
+			reply{status: 200, body: statusBody("FAILED", noCapacity)}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, Options{})
