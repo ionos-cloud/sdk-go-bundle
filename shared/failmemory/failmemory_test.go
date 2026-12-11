@@ -766,3 +766,26 @@ func TestTerminalFailureIsAboutTheWholeBody(t *testing.T) {
 	assert.True(t, f.sent(call{method: http.MethodPost, path: serversPath, body: prefix + `"cores":2}}`}),
 		"differs only after the first MiB")
 }
+
+func TestTerminalFailureWithoutBodyBlocksOnlyThat(t *testing.T) {
+	f := newFixture(t, Options{})
+	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-101", "missing body")})
+	empty := call{method: http.MethodPost, path: serversPath}
+	require.True(t, f.sent(empty))
+	assert.Equal(t, errclass.Terminal, f.backoffErr(empty).Class)
+	assert.True(t, f.sent(createServer), "a POST with a body is another request")
+}
+
+func TestTerminalFailureOfUnreadableBodyIsNotRemembered(t *testing.T) {
+	f := newFixture(t, Options{})
+	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-101", "bad parameter")})
+	req, err := http.NewRequest(http.MethodPost, host+serversPath, io.NopCloser(strings.NewReader(`{"bad":1}`)))
+	require.NoError(t, err)
+	require.Nil(t, req.GetBody, "the body cannot be read again")
+	resp, err := f.client.Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+
+	assert.Equal(t, 0, f.mem.Len())
+	assert.True(t, f.sent(createServer))
+}

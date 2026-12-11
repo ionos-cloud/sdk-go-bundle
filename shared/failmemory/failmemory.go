@@ -34,7 +34,8 @@
 // For Terminal failures the key also includes a hash of the request's query
 // parameters and body: a rejected request says nothing about a different one, so
 // one bad request (an invalid body, depth or filter) does not block valid ones on
-// the same operation. The query is part of that hash only; the operation, as
+// the same operation. A Terminal failure of a request whose body cannot be read
+// again (no http.Request.GetBody) is not remembered. The query is part of that hash only; the operation, as
 // logged and reported, never includes it. Other classes (capacity, throttling,
 // maintenance, races) are about the target, not the request, and block the
 // operation regardless of the query and body.
@@ -556,7 +557,11 @@ func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 		}
 		var hash string
 		if cl.Class == errclass.Terminal {
-			hash = requestHash(req)
+			if hash = requestHash(req); hash == "" {
+				m.release(scopeOf(req))
+				logUnidentified(OperationOf(req), cl)
+				return
+			}
 		}
 		msg := errclass.BodyMessage(body)
 		if msg == "" {
@@ -616,7 +621,12 @@ func (m *Memory) observeRequestStatus(req *http.Request, resp *http.Response) {
 		}
 		hash := ""
 		if cl.Class == errclass.Terminal {
-			hash = o.reqHash
+			if hash = o.reqHash; hash == "" {
+				m.releaseLocked(o.scope)
+				m.mu.Unlock()
+				logUnidentified(o.scope.operation, cl)
+				return
+			}
 		}
 		gaveUp := m.record(o.scope, hash, cl, resp.StatusCode, msg)
 		m.mu.Unlock()
@@ -872,9 +882,17 @@ func contractOf(req *http.Request) string {
 // maxBodyBytes bounds how much of a response body is read.
 const maxBodyBytes = 1 << 20
 
+// logUnidentified logs a Terminal failure that is not remembered because the
+// request that failed cannot be identified.
+func logUnidentified(operation string, cl errclass.Classification) {
+	shared.LogDebug(" failmemory: %s failed with %s (Terminal), but its body cannot be read again: not remembered\n",
+		operation, cl.Code)
+}
+
 // requestHash fingerprints what a Terminal failure is about: req's query
-// parameters, in canonical order, and its whole body. It returns "" if the body
-// cannot be read again, which makes the failure block the whole operation.
+// parameters, in canonical order, and its whole body; a request without a body
+// has a fingerprint too. It returns "" if the body cannot be read again: such a
+// Terminal failure is not remembered, since "" would match every request.
 func requestHash(req *http.Request) string {
 	if req.GetBody == nil && req.Body != nil && req.Body != http.NoBody {
 		return ""
