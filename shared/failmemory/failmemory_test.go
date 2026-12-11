@@ -111,6 +111,16 @@ type call struct {
 
 func (f *fixture) do(c call) (*http.Response, error) {
 	f.t.Helper()
+	resp, err := f.client.Do(f.request(c))
+	if resp != nil {
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+	}
+	return resp, err
+}
+
+func (f *fixture) request(c call) *http.Request {
+	f.t.Helper()
 	if c.token == "" {
 		c.token = "token-a"
 	}
@@ -127,12 +137,7 @@ func (f *fixture) do(c call) (*http.Response, error) {
 	if c.contract != "" {
 		req.Header.Set(ContractHeader, c.contract)
 	}
-	resp, err := f.client.Do(req)
-	if resp != nil {
-		_, _ = io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-	}
-	return resp, err
+	return req
 }
 
 // sent reports whether the call reached the backend.
@@ -664,4 +669,75 @@ func TestBlockedRequestReturnsBeforeTransport(t *testing.T) {
 	err = f.mem.Check(req)
 	var be *BackoffError
 	require.True(t, errors.As(err, &be))
+}
+
+func TestOneProbePerWindow(t *testing.T) {
+	response := func(status int, body string, h http.Header) *http.Response {
+		if h == nil {
+			h = http.Header{}
+		}
+		return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: h,
+			Body: io.NopCloser(strings.NewReader(body))}
+	}
+	accepted := http.Header{"Location": {host + "/cloudapi/v6/requests/probe/status"}}
+	for name, tc := range map[string]struct {
+		outcome     func(f *fixture, probe *http.Request)
+		nextAllowed bool
+	}{
+		"in flight":     {func(*fixture, *http.Request) {}, false},
+		"lease ran out": {func(f *fixture, _ *http.Request) { f.clock.Advance(30 * time.Second) }, true},
+		"transport error": {func(f *fixture, probe *http.Request) {
+			f.mem.Observe(probe, nil, errors.New("connection reset"))
+		}, true},
+		"failure without a known code": {func(f *fixture, probe *http.Request) {
+			f.mem.Observe(probe, response(500, "{}", nil), nil)
+		}, true},
+		"not found": {func(f *fixture, probe *http.Request) {
+			f.mem.Observe(probe, response(404, "{}", nil), nil)
+		}, true},
+		"success": {func(f *fixture, probe *http.Request) {
+			f.mem.Observe(probe, response(201, "{}", nil), nil)
+		}, true},
+		"accepted, request still running": {func(f *fixture, probe *http.Request) {
+			f.mem.Observe(probe, response(202, "{}", accepted), nil)
+		}, false},
+		"accepted, request DONE": {func(f *fixture, probe *http.Request) {
+			f.mem.Observe(probe, response(202, "{}", accepted), nil)
+			f.be.set(http.MethodGet, "/cloudapi/v6/requests/probe/status", reply{status: 200, body: statusBody("DONE", "")})
+			require.True(t, f.sent(call{method: http.MethodGet, path: "/cloudapi/v6/requests/probe/status"}))
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, Options{})
+			f.failAsync(createServer, http.StatusAccepted, noCapacity)
+			f.clock.Advance(f.backoffErr(createServer).Until.Sub(f.clock.Now()))
+
+			probe := f.request(createServer)
+			require.NoError(t, f.mem.Check(probe), "the first call after the window is the probe")
+			var be *BackoffError
+			require.ErrorAs(t, f.mem.Check(f.request(createServer)), &be, "others wait for the probe")
+			assert.Equal(t, 30*time.Second, be.Until.Sub(f.clock.Now()), "for one window at most")
+
+			tc.outcome(f, probe)
+			next := f.mem.Check(f.request(createServer))
+			if tc.nextAllowed {
+				assert.NoError(t, next)
+			} else {
+				assert.ErrorAs(t, next, &be)
+			}
+		})
+	}
+}
+
+func TestProbeFailureStartsNextWindow(t *testing.T) {
+	f := newFixture(t, Options{})
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
+	f.clock.Advance(f.backoffErr(createServer).Until.Sub(f.clock.Now()))
+
+	f.failAsync(createServer, http.StatusAccepted, noCapacity) // the probe, which fails
+	be := f.backoffErr(createServer)
+	assert.Equal(t, 2, be.Failures)
+	assert.Equal(t, time.Minute, be.Until.Sub(f.clock.Now()), "the next window, not the probe's lease")
+	f.clock.Advance(time.Minute)
+	assert.True(t, f.sent(createServer), "next probe")
 }

@@ -67,6 +67,14 @@
 // consecutive failures the BackoffError reports GaveUp and errclass.Terminal;
 // the memory still lets one call through per window so recovery is noticed.
 //
+// # Recovery probe
+//
+// When a window passes, only the first call is sent: it probes whether the
+// failure is over. Other calls of the same operation are blocked until the
+// probe's outcome is known, or for one more window at most, so a burst of
+// waiting callers does not all reach a target that may still be failing. The
+// probe of an asynchronous call lasts until its request is DONE or FAILED.
+//
 // # In-call retries
 //
 // Requests whose context is marked as an in-call retry attempt
@@ -242,9 +250,12 @@ type entry struct {
 	failures    int
 	first, last time.Time
 	until       time.Time
-	gaveUp      bool
-	status      int
-	message     string
+	// probeUntil is when the lease of the recovery probe in flight ends, if
+	// one is: see lookup.
+	probeUntil time.Time
+	gaveUp     bool
+	status     int
+	message    string
 }
 
 type origin struct {
@@ -422,19 +433,26 @@ func (m *Memory) check(req *http.Request) *BackoffError {
 	return be
 }
 
-// lookup returns the error for the entry of sc whose window ends last, or nil
-// if no window is open. An entry tied to a request body matches only if hash
-// is that body's hash; if hash is nil and such an entry's window is open,
-// lookup returns needHash instead.
+// lookup returns the error for sc if a call must not be sent now, or nil.
+//
+// Once the window of a remembered failure has passed, the first caller is let
+// through as the recovery probe and holds a lease one window long; the other
+// callers are blocked until the probe's outcome is known (see Observe and
+// release) or the lease runs out. So a failing target gets one call per window,
+// however many callers are waiting for it.
 func (m *Memory) lookup(sc scope, hash *string) (be *BackoffError, needHash bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	now := m.now()
-	var hit *entry
+	var (
+		hit      *entry
+		hitUntil time.Time
+		probe    []*entry
+	)
 	for _, e := range m.scopes[sc] {
-		if !now.Before(e.until) {
-			continue
+		if now.After(e.until.Add(m.forgetAfter)) {
+			continue // forgotten
 		}
 		if e.bodyHash != "" {
 			if hash == nil {
@@ -444,18 +462,30 @@ func (m *Memory) lookup(sc scope, hash *string) (be *BackoffError, needHash bool
 				continue
 			}
 		}
-		if hit == nil || e.until.After(hit.until) {
-			hit = e
+		until := e.until
+		if e.probeUntil.After(until) {
+			until = e.probeUntil
+		}
+		if !now.Before(until) {
+			probe = append(probe, e)
+			continue
+		}
+		if hit == nil || until.After(hitUntil) {
+			hit, hitUntil = e, until
 		}
 	}
-	if hit == nil {
-		return nil, false
+	if hit != nil {
+		return m.backoffError(sc, hit, hitUntil), false
 	}
-	return m.backoffError(sc, hit), false
+	for _, e := range probe {
+		e.probeUntil = now.Add(e.until.Sub(e.last))
+	}
+	return nil, false
 }
 
-// backoffError describes e. It must be called with m.mu held.
-func (m *Memory) backoffError(sc scope, e *entry) *BackoffError {
+// backoffError describes e, blocking calls until until. It must be called with
+// m.mu held.
+func (m *Memory) backoffError(sc scope, e *entry, until time.Time) *BackoffError {
 	return &BackoffError{
 		Operation:    sc.operation,
 		VDC:          sc.vdc,
@@ -463,7 +493,7 @@ func (m *Memory) backoffError(sc scope, e *entry) *BackoffError {
 		Class:        e.class,
 		Failures:     e.failures,
 		FirstFailure: e.first,
-		Until:        e.until,
+		Until:        until,
 		GaveUp:       e.gaveUp,
 		LastStatus:   e.status,
 		LastMessage:  e.message,
@@ -472,8 +502,16 @@ func (m *Memory) backoffError(sc scope, e *entry) *BackoffError {
 }
 
 // Observe records the outcome of sending req. resp's body is left readable.
+//
+// Every outcome ends a recovery probe of req's operation (see lookup): a
+// success clears the operation, a remembered failure starts a new window, and
+// anything else (a transport error, a 404, a failure without a known code)
+// releases the probe so the next call is let through. The exception is a call
+// accepted as an asynchronous request: its probe lasts until the request is DONE
+// or FAILED, or until its lease runs out if nobody polls it.
 func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 	if err != nil || resp == nil {
+		m.release(scopeOf(req))
 		return
 	}
 	if isStatusPoll(req) {
@@ -505,12 +543,13 @@ func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 		m.link(id, origin{scope: sc, bodyHash: hash, at: m.now()})
 		m.mu.Unlock()
 	case resp.StatusCode == http.StatusNotFound:
-		return
+		m.release(scopeOf(req))
 	default:
 		body := peekBody(resp)
 		apiErr := shared.NewGenericOpenAPIError(resp.Status, body, nil, resp.StatusCode)
 		cl := m.classifier.ClassifyResponse(apiErr, shared.NewAPIResponse(resp))
 		if cl.Source != errclass.SourceCode {
+			m.release(scopeOf(req))
 			return
 		}
 		var hash string
@@ -598,6 +637,7 @@ func (m *Memory) notifyGiveUp(gaveUp []*BackoffError) {
 // returns the give-up for notifyGiveUp. It must be called with m.mu held.
 func (m *Memory) record(sc scope, hash string, cl errclass.Classification, status int, msg string) []*BackoffError {
 	now := m.now()
+	m.releaseLocked(sc) // the new window replaces any probe
 	sk := subKey{code: cl.Code, bodyHash: hash}
 	entries := m.scopes[sc]
 	if entries == nil {
@@ -631,7 +671,7 @@ func (m *Memory) record(sc scope, hash string, cl errclass.Classification, statu
 		shared.LogDebug(" failmemory: giving up on %s: failing with %s since %s (%d failures); "+
 			"letting one call through every %s\n",
 			sc.operation, describeFailure(status, e.code, e.class), e.first.Format(time.RFC3339), e.failures, roundWait(d))
-		gaveUp = []*BackoffError{m.backoffError(sc, e)}
+		gaveUp = []*BackoffError{m.backoffError(sc, e, e.until)}
 	case e.failures == 1:
 		shared.LogDebug(" failmemory: %s failed with %s, blocking repeats for %s\n",
 			sc.operation, describeFailure(status, e.code, e.class), roundWait(d))
@@ -639,6 +679,21 @@ func (m *Memory) record(sc scope, hash string, cl errclass.Classification, statu
 
 	m.evict(now)
 	return gaveUp
+}
+
+// release ends the recovery probe of sc, if one is in flight, so the next call
+// is let through.
+func (m *Memory) release(sc scope) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releaseLocked(sc)
+}
+
+// releaseLocked is release with m.mu held.
+func (m *Memory) releaseLocked(sc scope) {
+	for _, e := range m.scopes[sc] {
+		e.probeUntil = time.Time{}
+	}
 }
 
 // clear must be called with m.mu held.
