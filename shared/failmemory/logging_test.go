@@ -100,7 +100,6 @@ func TestLogsAsyncFailure(t *testing.T) {
 	require.True(t, f.sent(call{method: http.MethodGet, path: statusPath}))
 
 	assert.Equal(t, []string{
-		" failmemory: GET " + statusPath + " failed with FAILED VDC-5-601 (BackoffThenStop), blocking repeats for 30s",
 		" failmemory: POST /cloudapi/v6/datacenters/{datacenterId}/servers failed with FAILED VDC-5-601 (BackoffThenStop), blocking repeats for 30s",
 	}, linesWith(buf, "blocking repeats"))
 }
@@ -108,8 +107,7 @@ func TestLogsAsyncFailure(t *testing.T) {
 func TestNoLogsWhenOff(t *testing.T) {
 	buf := captureLog(t, shared.Off)
 	f := newFixture(t, Options{})
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
-	require.True(t, f.sent(createServer))
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
 	f.backoffErr(createServer)
 	assert.Empty(t, buf.String())
 }

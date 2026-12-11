@@ -160,20 +160,7 @@ func Operation(ctx context.Context, op func(context.Context) error, opts Operati
 	if maxElapsed <= 0 {
 		maxElapsed = DefaultOperationMaxElapsed
 	}
-	policies := failmemory.DefaultPolicies()
-	for class, p := range opts.Policies {
-		d := policies[class]
-		if p.Base > 0 {
-			d.Base = p.Base
-		}
-		if p.Max > 0 {
-			d.Max = p.Max
-		}
-		if p.GiveUpAfter > 0 {
-			d.GiveUpAfter = p.GiveUpAfter
-		}
-		policies[class] = d
-	}
+	policies := failmemory.ResolvePolicies(opts.Policies)
 
 	start := opNow()
 	var (
@@ -218,7 +205,7 @@ func Operation(ctx context.Context, op func(context.Context) error, opts Operati
 			if p.GiveUpAfter > 0 && now.Sub(firstFailure) >= p.GiveUpAfter {
 				return stop(StopGaveUp)
 			}
-			wait = max(backoffWindow(p, failures), cl.RetryAfter)
+			wait = max(p.Window(failures, randFloat64()), cl.RetryAfter)
 		}
 
 		if now.Add(wait).Sub(start) > maxElapsed {
@@ -255,17 +242,4 @@ func describeClass(cl errclass.Classification) string {
 		s = "failure memory block " + s
 	}
 	return s + " (" + cl.Class.String() + ")"
-}
-
-// backoffWindow returns the jittered wait after the n-th failure under p.
-func backoffWindow(p failmemory.Policy, n int) time.Duration {
-	d := p.Base
-	for i := 1; i < n && d < p.Max; i++ {
-		d *= 2
-	}
-	d = min(d, p.Max)
-	if d <= 0 {
-		return 0
-	}
-	return d/2 + time.Duration(randFloat64()*float64(d/2))
 }

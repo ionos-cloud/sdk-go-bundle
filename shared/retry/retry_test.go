@@ -132,15 +132,6 @@ func TestDoWithApplicationRetry(t *testing.T) {
 			wantBody:     errBody("101"),
 		},
 		{
-			name:         "BackoffThenStop code is left to the caller",
-			method:       http.MethodPost,
-			steps:        []step{{422, errBody("601")}},
-			maxRetries:   3,
-			wantAttempts: []int{0},
-			wantStatus:   422,
-			wantBody:     errBody("601"),
-		},
-		{
 			name:         "POST with a Retry code is left to the caller",
 			method:       http.MethodPost,
 			steps:        []step{{422, errBody("1959")}},

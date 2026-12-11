@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -83,11 +84,12 @@ func (b *backend) count() int {
 }
 
 type fixture struct {
-	t      *testing.T
-	clock  *clock
-	be     *backend
-	mem    *Memory
-	client *http.Client
+	t        *testing.T
+	clock    *clock
+	be       *backend
+	mem      *Memory
+	client   *http.Client
+	requests int
 }
 
 func newFixture(t *testing.T, opts Options) *fixture {
@@ -153,6 +155,36 @@ func (f *fixture) backoffErr(c call) *BackoffError {
 	return be
 }
 
+// failAsync sends c, which the API accepts with the given status (201 or 202)
+// and a Location pointing at a new request, then polls that request, which
+// has FAILED with msg. This is how capacity and limit errors such as VDC-5-601
+// arrive: never as an HTTP error status.
+func (f *fixture) failAsync(c call, accepted int, msg string) {
+	f.t.Helper()
+	f.async(c, accepted, fmt.Sprintf(`{"metadata":{"status":"FAILED","message":%q}}`, msg))
+}
+
+// doneAsync sends c, which the API accepts with the given status, then polls
+// its request, which is DONE.
+func (f *fixture) doneAsync(c call, accepted int) {
+	f.t.Helper()
+	f.async(c, accepted, `{"metadata":{"status":"DONE"}}`)
+}
+
+func (f *fixture) async(c call, accepted int, statusBody string) {
+	f.t.Helper()
+	f.requests++
+	statusPath := fmt.Sprintf("/cloudapi/v6/requests/async-%d/status", f.requests)
+	f.be.set(c.method, c.path, reply{status: accepted, body: "{}",
+		header: http.Header{"Location": {host + statusPath}}})
+	f.be.set(http.MethodGet, statusPath, reply{status: http.StatusOK, body: statusBody})
+	require.True(f.t, f.sent(c), "call blocked")
+	require.True(f.t, f.sent(call{method: http.MethodGet, path: statusPath, token: c.token, contract: c.contract}),
+		"poll blocked")
+}
+
+const noCapacity = "[VDC-5-601] no free resources"
+
 func errBody(code, msg string) string {
 	return fmt.Sprintf(`{"httpStatus":422,"messages":[{"errorCode":%q,"message":%q}]}`, code, msg)
 }
@@ -160,10 +192,16 @@ func errBody(code, msg string) string {
 var createServer = call{method: http.MethodPost, path: serversPath, body: `{"properties":{"name":"a"}}`}
 
 func TestCapacityFailureBlocksSameOperation(t *testing.T) {
-	f := newFixture(t, Options{})
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "[VDC-5-601] no free resources")})
+	// The create is accepted (201 or 202); the capacity error only shows when
+	// its request is polled.
+	for _, accepted := range []int{http.StatusCreated, http.StatusAccepted} {
+		t.Run(strconv.Itoa(accepted), func(t *testing.T) { testCapacityFailureBlocksSameOperation(t, accepted) })
+	}
+}
 
-	assert.True(t, f.sent(createServer))
+func testCapacityFailureBlocksSameOperation(t *testing.T, accepted int) {
+	f := newFixture(t, Options{})
+	f.failAsync(createServer, accepted, noCapacity)
 
 	be := f.backoffErr(createServer)
 	assert.Equal(t, "POST /cloudapi/v6/datacenters/{datacenterId}/servers", be.Operation)
@@ -171,12 +209,12 @@ func TestCapacityFailureBlocksSameOperation(t *testing.T) {
 	assert.Equal(t, "VDC-5-601", be.Code)
 	assert.Equal(t, errclass.BackoffThenStop, be.Class)
 	assert.Equal(t, 1, be.Failures)
-	assert.Equal(t, 422, be.LastStatus)
-	assert.Contains(t, be.Error(), "[VDC-5-601] no free resources")
+	assert.Equal(t, http.StatusOK, be.LastStatus, "the status of the poll that reported FAILED")
+	assert.Contains(t, be.Error(), noCapacity)
 
 	cl := errclass.Classify(fmt.Errorf("wrapped: %w", be))
 	assert.Equal(t, errclass.Classification{Class: errclass.BackoffThenStop, RetryAfter: 30 * time.Second,
-		Code: "VDC-5-601", HTTPStatus: 422, Source: errclass.SourceFailureMemory}, cl)
+		Code: "VDC-5-601", HTTPStatus: http.StatusOK, Source: errclass.SourceFailureMemory}, cl)
 
 	other := createServer
 	other.body = `{"properties":{"name":"b"}}`
@@ -197,17 +235,16 @@ func TestCapacityFailureBlocksSameOperation(t *testing.T) {
 	assert.True(t, f.sent(call{method: http.MethodGet, path: serversPath}), "other operation")
 
 	f.clock.Advance(30 * time.Second)
-	assert.True(t, f.sent(createServer), "window passed")
+	f.failAsync(createServer, accepted, noCapacity) // window passed: sent again, fails again
 	assert.Equal(t, 60*time.Second, f.backoffErr(createServer).Until.Sub(f.clock.Now()), "window doubles")
 }
 
 func TestWindowCapAndGiveUp(t *testing.T) {
 	f := newFixture(t, Options{})
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
 
 	var windows []time.Duration
 	for range 8 {
-		require.True(t, f.sent(createServer))
+		f.failAsync(createServer, http.StatusAccepted, noCapacity)
 		be := f.backoffErr(createServer)
 		w := be.Until.Sub(f.clock.Now())
 		windows = append(windows, w)
@@ -219,7 +256,7 @@ func TestWindowCapAndGiveUp(t *testing.T) {
 	// Keeps retrying every 15 minutes, without giving up, for a whole day.
 	elapsed := 30*time.Second + m + 2*m + 4*m + 8*m + 3*15*m
 	for elapsed < 24*time.Hour {
-		require.True(t, f.sent(createServer))
+		f.failAsync(createServer, http.StatusAccepted, noCapacity)
 		be := f.backoffErr(createServer)
 		require.False(t, be.GaveUp, "gave up after only %s", elapsed)
 		w := be.Until.Sub(f.clock.Now())
@@ -228,7 +265,7 @@ func TestWindowCapAndGiveUp(t *testing.T) {
 		elapsed += w
 	}
 
-	require.True(t, f.sent(createServer))
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
 	be := f.backoffErr(createServer)
 	assert.True(t, be.GaveUp)
 	assert.Equal(t, errclass.Terminal, be.Classification().Class)
@@ -237,24 +274,30 @@ func TestWindowCapAndGiveUp(t *testing.T) {
 
 func TestJitterStaysWithinHalfToFullWindow(t *testing.T) {
 	f := newFixture(t, Options{Rand: func() float64 { return 0 }})
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
-	require.True(t, f.sent(createServer))
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
 	assert.Equal(t, 15*time.Second, f.backoffErr(createServer).Until.Sub(f.clock.Now()))
 }
 
 func TestSuccessClears(t *testing.T) {
 	f := newFixture(t, Options{})
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
-	require.True(t, f.sent(createServer))
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
+	f.clock.Advance(30 * time.Second)
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
+	require.Equal(t, 2, f.backoffErr(createServer).Failures)
+	f.clock.Advance(time.Minute)
+
+	// An accepted call whose request reaches DONE clears the count.
+	f.doneAsync(createServer, http.StatusAccepted)
+	assert.True(t, f.sent(createServer), "not blocked after DONE")
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
+	assert.Equal(t, 1, f.backoffErr(createServer).Failures, "count restarted after DONE")
 	f.clock.Advance(30 * time.Second)
 
-	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}"})
+	// So does a call that succeeds without an asynchronous request.
+	f.be.set(http.MethodPost, serversPath, reply{status: http.StatusCreated, body: "{}"})
 	require.True(t, f.sent(createServer))
-	assert.Equal(t, 0, f.mem.Len())
-
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
-	require.True(t, f.sent(createServer))
-	assert.Equal(t, 1, f.backoffErr(createServer).Failures, "count restarted")
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
+	assert.Equal(t, 1, f.backoffErr(createServer).Failures, "count restarted after a synchronous success")
 }
 
 func TestTerminalFailureIsScopedToTheBody(t *testing.T) {
@@ -269,6 +312,28 @@ func TestTerminalFailureIsScopedToTheBody(t *testing.T) {
 	other := createServer
 	other.body = `{"properties":{"name":"fixed"}}`
 	assert.True(t, f.sent(other), "a different request is not blocked by a rejected one")
+}
+
+func TestCheckHashesBodyOnlyWhenNeeded(t *testing.T) {
+	f := newFixture(t, Options{})
+	hashed := 0
+	newReq := func() *http.Request {
+		req, err := http.NewRequest(http.MethodPost, host+serversPath, strings.NewReader(createServer.body))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer token-a")
+		getBody := req.GetBody
+		req.GetBody = func() (io.ReadCloser, error) { hashed++; return getBody() }
+		return req
+	}
+
+	require.NoError(t, f.mem.Check(newReq()))
+	assert.Zero(t, hashed, "nothing remembered: body not read")
+
+	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-101", "bad parameter")})
+	require.True(t, f.sent(createServer))
+	var be *BackoffError
+	require.ErrorAs(t, f.mem.Check(newReq()), &be)
+	assert.Equal(t, 1, hashed, "a body-scoped entry is open: body read once")
 }
 
 func TestShortRetryWindowIsShortAndGivesUp(t *testing.T) {
@@ -321,7 +386,7 @@ func TestRetryAfterExtendsWindow(t *testing.T) {
 	assert.Equal(t, DefaultMaxWindow, f.backoffErr(createServer).Until.Sub(f.clock.Now()), "capped")
 }
 
-func TestAsyncFailureBlocksPollAndOriginalCall(t *testing.T) {
+func TestAsyncFailureBlocksOriginalCallNotPoll(t *testing.T) {
 	f := newFixture(t, Options{})
 	statusPath := "/cloudapi/v6/requests/r1/status"
 	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
@@ -333,16 +398,91 @@ func TestAsyncFailureBlocksPollAndOriginalCall(t *testing.T) {
 	require.True(t, f.sent(createServer))
 	require.True(t, f.sent(poll))
 
-	be := f.backoffErr(poll)
-	assert.Equal(t, "GET "+statusPath, be.Operation)
-	assert.Equal(t, "dc1", be.VDC, "VDC taken from the call that created the request")
+	be := f.backoffErr(createServer)
+	assert.Equal(t, errclass.BackoffThenStop, be.Class)
+	assert.Equal(t, "dc1", be.VDC)
 	assert.Equal(t, "VDC-5-601", be.Code)
 	assert.Equal(t, http.StatusOK, be.LastStatus)
 
-	be = f.backoffErr(createServer)
-	assert.Equal(t, errclass.BackoffThenStop, be.Class)
+	assert.True(t, f.sent(poll), "re-polling a failed request is not blocked")
+}
 
-	assert.True(t, f.sent(call{method: http.MethodGet, path: "/cloudapi/v6/requests/r2/status"}), "other request")
+func TestRepollingFailedRequestCountsOnce(t *testing.T) {
+	f := newFixture(t, Options{})
+	statusPath := "/cloudapi/v6/requests/r1/status"
+	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+		header: http.Header{"Location": {host + statusPath}}})
+	f.be.set(http.MethodGet, statusPath, reply{status: 200,
+		body: `{"metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`})
+	poll := call{method: http.MethodGet, path: statusPath}
+	require.True(t, f.sent(createServer))
+	require.True(t, f.sent(poll))
+	until := f.backoffErr(createServer).Until
+
+	// Polling again, inside or after the window, is not a new failure.
+	require.True(t, f.sent(poll))
+	f.clock.Advance(until.Sub(f.clock.Now()))
+	require.True(t, f.sent(poll))
+	require.True(t, f.sent(poll))
+
+	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+		header: http.Header{"Location": {host + "/cloudapi/v6/requests/r2/status"}}})
+	require.True(t, f.sent(createServer), "window of the single failure has passed")
+}
+
+func TestFailedRequestThatEndsDoneClears(t *testing.T) {
+	f := newFixture(t, Options{})
+	statusPath := "/cloudapi/v6/requests/r1/status"
+	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+		header: http.Header{"Location": {host + statusPath}}})
+	f.be.set(http.MethodGet, statusPath, reply{status: 200,
+		body: `{"metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`})
+	poll := call{method: http.MethodGet, path: statusPath}
+	require.True(t, f.sent(createServer))
+	require.True(t, f.sent(poll))
+	f.backoffErr(createServer)
+
+	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: `{"metadata":{"status":"DONE"}}`})
+	require.True(t, f.sent(poll))
+	assert.Equal(t, 0, f.mem.Len())
+	assert.True(t, f.sent(createServer), "not blocked once the request is DONE")
+}
+
+func TestExpiredLinkIsIgnored(t *testing.T) {
+	f := newFixture(t, Options{RequestTTL: time.Hour})
+	oldPath := "/cloudapi/v6/requests/old/status"
+	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+		header: http.Header{"Location": {host + oldPath}}})
+	require.True(t, f.sent(createServer))
+	f.clock.Advance(time.Hour + time.Second)
+
+	// A current failure is not cleared by the old request's DONE.
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
+	f.be.set(http.MethodGet, oldPath, reply{status: 200, body: `{"metadata":{"status":"DONE"}}`})
+	require.True(t, f.sent(call{method: http.MethodGet, path: oldPath}))
+	assert.Equal(t, 1, f.backoffErr(createServer).Failures)
+
+	// Nor is the old request's FAILED counted.
+	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+		header: http.Header{"Location": {host + "/cloudapi/v6/requests/old2/status"}}})
+	f.clock.Advance(f.backoffErr(createServer).Until.Sub(f.clock.Now()))
+	require.True(t, f.sent(createServer))
+	f.clock.Advance(time.Hour + time.Second)
+	f.be.set(http.MethodGet, "/cloudapi/v6/requests/old2/status", reply{status: 200,
+		body: `{"metadata":{"status":"FAILED","message":"` + noCapacity + `"}}`})
+	require.True(t, f.sent(call{method: http.MethodGet, path: "/cloudapi/v6/requests/old2/status"}))
+	assert.True(t, f.sent(createServer))
+}
+
+func TestUnlinkedAsyncFailureIsNotRemembered(t *testing.T) {
+	f := newFixture(t, Options{})
+	statusPath := "/cloudapi/v6/requests/unknown/status"
+	f.be.set(http.MethodGet, statusPath, reply{status: 200,
+		body: `{"metadata":{"status":"FAILED","message":"[VDC-5-601] no free resources"}}`})
+	poll := call{method: http.MethodGet, path: statusPath}
+	require.True(t, f.sent(poll))
+	require.True(t, f.sent(poll))
+	assert.True(t, f.sent(createServer))
 }
 
 func TestRepeatedAsyncFailuresKeepCounting(t *testing.T) {
@@ -388,10 +528,6 @@ func TestRepeatedAsyncFailuresKeepCounting(t *testing.T) {
 func TestAsyncDoneClears(t *testing.T) {
 	f := newFixture(t, Options{})
 	statusPath := "/cloudapi/v6/requests/r1/status"
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
-	require.True(t, f.sent(createServer))
-	f.clock.Advance(time.Minute)
-
 	f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
 		header: http.Header{"Location": {host + statusPath}}})
 	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: `{"metadata":{"status":"RUNNING"}}`})
@@ -404,9 +540,9 @@ func TestAsyncDoneClears(t *testing.T) {
 	assert.Equal(t, errclass.Retry, be.Class, "async failure without a known code is still remembered")
 	assert.Equal(t, 5*time.Second, be.Until.Sub(f.clock.Now()))
 
+	// The re-sent call is accepted as a new request, which reaches DONE.
 	f.clock.Advance(5 * time.Second)
-	f.be.set(http.MethodGet, statusPath, reply{status: 200, body: `{"metadata":{"status":"DONE"}}`})
-	require.True(t, f.sent(call{method: http.MethodGet, path: statusPath}))
+	f.doneAsync(createServer, http.StatusAccepted)
 	assert.Equal(t, 0, f.mem.Len())
 	assert.True(t, f.sent(createServer))
 }
@@ -424,10 +560,9 @@ func TestInCallRetryAttemptsAreNotBlocked(t *testing.T) {
 
 func TestForgetAfterRestartsCount(t *testing.T) {
 	f := newFixture(t, Options{ForgetAfter: time.Minute})
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
-	require.True(t, f.sent(createServer))
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
 	f.clock.Advance(30*time.Second + time.Minute + time.Second)
-	require.True(t, f.sent(createServer))
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
 	assert.Equal(t, 1, f.backoffErr(createServer).Failures)
 }
 
@@ -435,7 +570,7 @@ func TestMaxEntries(t *testing.T) {
 	f := newFixture(t, Options{MaxEntries: 2})
 	for i := range 3 {
 		path := fmt.Sprintf("/cloudapi/v6/datacenters/dc%d/servers", i)
-		f.be.set(http.MethodPost, path, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
+		f.be.set(http.MethodPost, path, reply{status: 422, body: errBody("VDC-5-101", "bad parameter")})
 		require.True(t, f.sent(call{method: http.MethodPost, path: path}))
 		f.clock.Advance(time.Second)
 	}
@@ -445,30 +580,46 @@ func TestMaxEntries(t *testing.T) {
 
 func TestPoliciesOverride(t *testing.T) {
 	f := newFixture(t, Options{Policies: map[errclass.Class]Policy{errclass.BackoffThenStop: {Base: 2 * time.Minute}}})
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
-	require.True(t, f.sent(createServer))
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
 	assert.Equal(t, 2*time.Minute, f.backoffErr(createServer).Until.Sub(f.clock.Now()))
 }
 
 func TestResponseBodyStaysReadable(t *testing.T) {
-	f := newFixture(t, Options{})
-	body := errBody("VDC-5-601", "no capacity")
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: body})
-
-	req, err := http.NewRequest(http.MethodPost, host+serversPath, strings.NewReader("{}"))
-	require.NoError(t, err)
-	resp, err := f.client.Do(req)
-	require.NoError(t, err)
-	defer func() { _ = resp.Body.Close() }()
-	got, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	assert.Equal(t, body, string(got))
+	statusPath := "/cloudapi/v6/requests/r1/status"
+	for name, tc := range map[string]struct {
+		method, path string
+		reply        reply
+		linked       bool
+	}{
+		"error response": {http.MethodPost, serversPath,
+			reply{status: 422, body: errBody("VDC-5-101", "bad parameter")}, false},
+		"FAILED request status": {http.MethodGet, statusPath,
+			reply{status: 200, body: `{"metadata":{"status":"FAILED","message":"` + noCapacity + `"}}`}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, Options{})
+			if tc.linked {
+				f.be.set(http.MethodPost, serversPath, reply{status: 202, body: "{}",
+					header: http.Header{"Location": {host + statusPath}}})
+				require.True(t, f.sent(createServer))
+			}
+			f.be.set(tc.method, tc.path, tc.reply)
+			req, err := http.NewRequest(tc.method, host+tc.path, nil)
+			require.NoError(t, err)
+			resp, err := f.client.Do(req)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, tc.reply.body, string(got))
+			assert.Equal(t, 1, f.mem.Len(), "and the failure was recorded")
+		})
+	}
 }
 
 func TestBlockedRequestReturnsBeforeTransport(t *testing.T) {
 	f := newFixture(t, Options{})
-	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-601", "no capacity")})
-	require.True(t, f.sent(createServer))
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
 
 	req, err := http.NewRequest(http.MethodPost, host+serversPath, strings.NewReader(createServer.body))
 	require.NoError(t, err)

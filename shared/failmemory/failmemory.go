@@ -42,9 +42,13 @@
 // Most IONOS Cloud writes return 202 and fail later, when the request is
 // polled. When a call returns a Location header pointing at
 // /requests/{id}/status, the memory links that request ID to the call. When a
-// later poll of that status reports FAILED, the failure is remembered both for
-// the poll (so a caller that keeps polling a dead request is throttled) and for
-// the original call (so re-sending it is throttled too). DONE clears both.
+// later poll of that status reports FAILED, the failure is remembered for the
+// original call, so re-sending it is throttled. Polling the same request again
+// does not count the failure twice. DONE clears the original call's entries,
+// even after FAILED: a request seen FAILED can still end DONE. Polls themselves are never blocked: their answer
+// is cheap and does not change, and a caller re-reading it should see the real
+// status. A FAILED request whose call is unknown (sent by another process, or
+// its link evicted) is not remembered.
 //
 // The 202 itself does not clear the original call's entries: the call has only
 // been accepted, not succeeded. Clearing there would reset the failure count
@@ -132,6 +136,40 @@ func DefaultPolicies() map[errclass.Class]Policy {
 	}
 }
 
+// ResolvePolicies returns DefaultPolicies with overrides applied. Fields left
+// zero in an override keep the default.
+func ResolvePolicies(overrides map[errclass.Class]Policy) map[errclass.Class]Policy {
+	policies := DefaultPolicies()
+	for class, o := range overrides {
+		p := policies[class]
+		if o.Base > 0 {
+			p.Base = o.Base
+		}
+		if o.Max > 0 {
+			p.Max = o.Max
+		}
+		if o.GiveUpAfter > 0 {
+			p.GiveUpAfter = o.GiveUpAfter
+		}
+		policies[class] = p
+	}
+	return policies
+}
+
+// Window returns the jittered window after the n-th consecutive failure:
+// d/2 + r*d/2 with d = min(Max, Base*2^(n-1)). r is a random number in [0, 1).
+func (p Policy) Window(n int, r float64) time.Duration {
+	d := p.Base
+	for i := 1; i < n && d < p.Max; i++ {
+		d *= 2
+	}
+	d = min(d, p.Max)
+	if d <= 0 {
+		return 0
+	}
+	return d/2 + time.Duration(r*float64(d/2))
+}
+
 // Options configures a Memory. The zero value uses the defaults.
 type Options struct {
 	// Classifier classifies failures. Nil uses errclass.Default().
@@ -145,7 +183,9 @@ type Options struct {
 	// after that starts counting from one again. Default DefaultForgetAfter.
 	ForgetAfter time.Duration
 	// RequestTTL is how long an asynchronous request ID stays linked to the
-	// call that created it. Default DefaultRequestTTL.
+	// call that created it. A poll of an older request neither clears nor
+	// records anything for that call: its outcome is too old to say anything
+	// about the call now. Default DefaultRequestTTL.
 	RequestTTL time.Duration
 	// MaxEntries bounds the number of remembered failures and of linked
 	// request IDs, each. Default DefaultMaxEntries.
@@ -210,14 +250,17 @@ type entry struct {
 type origin struct {
 	scope    scope
 	bodyHash string
-	at       time.Time
+	// failed is set once the request has been seen FAILED and its failure
+	// recorded, so that polling it again does not count the failure twice.
+	failed bool
+	at     time.Time
 }
 
 // New returns an empty Memory.
 func New(opts Options) *Memory {
 	m := &Memory{
 		classifier:  opts.Classifier,
-		policies:    DefaultPolicies(),
+		policies:    ResolvePolicies(opts.Policies),
 		maxWindow:   opts.MaxWindow,
 		forgetAfter: opts.ForgetAfter,
 		requestTTL:  opts.RequestTTL,
@@ -232,21 +275,12 @@ func New(opts Options) *Memory {
 	if m.classifier == nil {
 		m.classifier = errclass.Default()
 	}
-	for class, p := range opts.Policies {
-		d := m.policies[class]
-		if p.Base > 0 {
-			d.Base = p.Base
-		}
-		if p.Max > 0 {
-			d.Max = p.Max
-		}
-		if p.GiveUpAfter > 0 {
-			d.GiveUpAfter = p.GiveUpAfter
-		}
-		m.policies[class] = d
-	}
 	if m.maxWindow <= 0 {
 		m.maxWindow = DefaultMaxWindow
+	}
+	for class, p := range m.policies {
+		p.Max = min(p.Max, m.maxWindow)
+		m.policies[class] = p
 	}
 	if m.forgetAfter <= 0 {
 		m.forgetAfter = DefaultForgetAfter
@@ -377,26 +411,47 @@ func (m *Memory) Check(req *http.Request) error {
 }
 
 func (m *Memory) check(req *http.Request) *BackoffError {
+	sc := scopeOf(req)
+	be, needHash := m.lookup(sc, nil)
+	if !needHash {
+		return be
+	}
+	// Hash the body only when an entry depends on it, and outside the lock.
 	hash := bodyHash(req)
+	be, _ = m.lookup(sc, &hash)
+	return be
+}
 
+// lookup returns the error for the entry of sc whose window ends last, or nil
+// if no window is open. An entry tied to a request body matches only if hash
+// is that body's hash; if hash is nil and such an entry's window is open,
+// lookup returns needHash instead.
+func (m *Memory) lookup(sc scope, hash *string) (be *BackoffError, needHash bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	sc := m.scopeOf(req)
 	now := m.now()
 	var hit *entry
 	for _, e := range m.scopes[sc] {
-		if !now.Before(e.until) || (e.bodyHash != "" && e.bodyHash != hash) {
+		if !now.Before(e.until) {
 			continue
+		}
+		if e.bodyHash != "" {
+			if hash == nil {
+				return nil, true
+			}
+			if e.bodyHash != *hash {
+				continue
+			}
 		}
 		if hit == nil || e.until.After(hit.until) {
 			hit = e
 		}
 	}
 	if hit == nil {
-		return nil
+		return nil, false
 	}
-	return m.backoffError(sc, hit)
+	return m.backoffError(sc, hit), false
 }
 
 // backoffError describes e. It must be called with m.mu held.
@@ -433,19 +488,18 @@ func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 				id = requestStatusID(u.Path)
 			}
 		}
-		var hash string
-		if id != "" {
-			hash = bodyHash(req)
-		}
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		sc := m.scopeOf(req)
+		sc := scopeOf(req)
 		if id == "" {
+			m.mu.Lock()
 			m.clear(sc)
+			m.mu.Unlock()
 			return
 		}
 		// Accepted, not done: keep counting until the request reaches DONE.
+		hash := bodyHash(req)
+		m.mu.Lock()
 		m.link(id, origin{scope: sc, bodyHash: hash, at: m.now()})
+		m.mu.Unlock()
 	case resp.StatusCode == http.StatusNotFound:
 		return
 	default:
@@ -463,8 +517,9 @@ func (m *Memory) Observe(req *http.Request, resp *http.Response, err error) {
 		if msg == "" {
 			msg = resp.Status
 		}
+		sc := scopeOf(req)
 		m.mu.Lock()
-		gaveUp := m.record(m.scopeOf(req), hash, cl, resp.StatusCode, msg)
+		gaveUp := m.record(sc, hash, cl, resp.StatusCode, msg)
 		m.mu.Unlock()
 		m.notifyGiveUp(gaveUp)
 	}
@@ -488,28 +543,37 @@ func (m *Memory) observeRequestStatus(req *http.Request, resp *http.Response) {
 	case "DONE":
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		m.clear(m.scopeOf(req))
-		if o, ok := m.requests[id]; ok {
+		if o, ok := m.origin(id); ok {
 			m.clear(o.scope)
 			delete(m.requests, id)
 		}
 	case "FAILED":
+		// The failure belongs to the call that started the request, not to the
+		// poll, and is counted once however often the request is polled. The
+		// link is kept, so that a later DONE for the same request still clears it.
+		m.mu.Lock()
+		o, ok := m.origin(id)
+		if !ok {
+			m.mu.Unlock()
+			shared.LogDebug(" failmemory: request %s FAILED, but the call that started it is unknown: not remembered\n", id)
+			return
+		}
+		if o.failed {
+			m.mu.Unlock()
+			return
+		}
+		o.failed = true
+		m.requests[id] = o
 		cl := m.classifier.Classify(errclass.NewRequestFailedError(id, st.Metadata.Message))
 		msg := st.Metadata.Message
 		if msg == "" {
 			msg = "request " + id + " failed"
 		}
-		m.mu.Lock()
-		gaveUp := m.record(m.scopeOf(req), "", cl, resp.StatusCode, msg)
-		if o, ok := m.requests[id]; ok {
-			hash := ""
-			if cl.Class == errclass.Terminal {
-				hash = o.bodyHash
-			}
-			if be := m.record(o.scope, hash, cl, resp.StatusCode, msg); be != nil {
-				gaveUp = append(gaveUp, be...)
-			}
+		hash := ""
+		if cl.Class == errclass.Terminal {
+			hash = o.bodyHash
 		}
+		gaveUp := m.record(o.scope, hash, cl, resp.StatusCode, msg)
 		m.mu.Unlock()
 		m.notifyGiveUp(gaveUp)
 	}
@@ -550,7 +614,7 @@ func (m *Memory) record(sc scope, hash string, cl errclass.Classification, statu
 	e.last, e.status, e.message = now, status, truncate(msg, 512)
 
 	p := m.policies[cl.Class]
-	d := m.window(p, e.failures)
+	d := p.Window(e.failures, m.rand())
 	if cl.RetryAfter > d {
 		d = min(cl.RetryAfter, m.maxWindow)
 	}
@@ -573,20 +637,6 @@ func (m *Memory) record(sc scope, hash string, cl errclass.Classification, statu
 	return gaveUp
 }
 
-// window returns the jittered window after the n-th consecutive failure.
-func (m *Memory) window(p Policy, n int) time.Duration {
-	capped := min(p.Max, m.maxWindow)
-	d := p.Base
-	for i := 1; i < n && d < capped; i++ {
-		d *= 2
-	}
-	d = min(d, capped)
-	if d <= 0 {
-		return 0
-	}
-	return d/2 + time.Duration(m.rand()*float64(d/2))
-}
-
 // clear must be called with m.mu held.
 func (m *Memory) clear(sc scope) {
 	if entries, ok := m.scopes[sc]; ok {
@@ -595,7 +645,20 @@ func (m *Memory) clear(sc scope) {
 	}
 }
 
-// link must be called with m.mu held.
+// origin returns the call that created request id, unless it is unknown or
+// linked longer than RequestTTL ago, in which case the link is dropped. It must
+// be called with m.mu held.
+func (m *Memory) origin(id string) (origin, bool) {
+	o, ok := m.requests[id]
+	if ok && m.now().Sub(o.at) > m.requestTTL {
+		delete(m.requests, id)
+		return origin{}, false
+	}
+	return o, ok
+}
+
+// link must be called with m.mu held. Expired links are dropped when they are
+// next used or when the map is full, so it never holds more than MaxEntries.
 func (m *Memory) link(id string, o origin) {
 	m.requests[id] = o
 	if len(m.requests) <= m.maxEntries {
@@ -679,19 +742,11 @@ func requestStatusID(path string) string {
 	return ""
 }
 
-// scopeOf must be called with m.mu held, because a request status poll takes
-// its VDC from the call that created the request.
-func (m *Memory) scopeOf(req *http.Request) scope {
+// scopeOf returns the scope req is remembered under. A request status poll has
+// no VDC: its path already names the one request it is about.
+func scopeOf(req *http.Request) scope {
 	vdc, path := normalizePath(req.URL.Path)
-	sc := scope{contract: contractOf(req), vdc: vdc, operation: req.Method + " " + path}
-	if vdc == "" {
-		if id := requestStatusID(path); id != "" {
-			if o, ok := m.requests[id]; ok {
-				sc.vdc = o.scope.vdc
-			}
-		}
-	}
-	return sc
+	return scope{contract: contractOf(req), vdc: vdc, operation: req.Method + " " + path}
 }
 
 // OperationOf returns the operation req is remembered under, as reported in
