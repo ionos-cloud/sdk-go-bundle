@@ -223,6 +223,11 @@ func Operation(ctx context.Context, op func(context.Context) error, opts Operati
 		if opSleep(ctx, wait) != nil {
 			return stop(StopContext)
 		}
+		// The check above used the planned wake-up. A slow OnRetry or a late
+		// timer can push the actual start past MaxElapsed.
+		if opNow().Sub(start) > maxElapsed {
+			return stop(StopMaxElapsed)
+		}
 	}
 }
 

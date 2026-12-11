@@ -123,6 +123,21 @@ func TestOperationMaxElapsedOverride(t *testing.T) {
 	assert.Equal(t, []time.Duration{30 * time.Second, time.Minute}, *waits)
 }
 
+func TestOperationRechecksMaxElapsedAfterWaiting(t *testing.T) {
+	fakeTime(t)
+	sleep := opSleep
+	opSleep = func(ctx context.Context, d time.Duration) error {
+		return sleep(ctx, d+31*time.Second) // a slow OnRetry, or a timer that wakes late
+	}
+	op, n := forever(requestFailed("VDC-5-601"))
+	err := Operation(context.Background(), op, OperationOptions{MaxElapsed: time.Minute})
+
+	oe := operationErr(t, err)
+	assert.Equal(t, StopMaxElapsed, oe.Reason)
+	assert.Equal(t, 1, *n, "the planned start (30s) was within MaxElapsed, the actual one (61s) is not")
+	assert.Equal(t, 61*time.Second, oe.Elapsed)
+}
+
 func TestOperationShortRetryGivesUpAfterTenMinutes(t *testing.T) {
 	fakeTime(t)
 	op, _ := forever(requestFailed("VDC-5-110"))
