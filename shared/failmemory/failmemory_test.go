@@ -755,3 +755,14 @@ func TestTerminalFailureIsAboutTheQuery(t *testing.T) {
 	assert.True(t, f.sent(call{method: http.MethodGet, path: serversPath + "?depth=1&pretty=true"}), "corrected query")
 	assert.True(t, f.sent(call{method: http.MethodGet, path: serversPath}), "no query")
 }
+
+func TestTerminalFailureIsAboutTheWholeBody(t *testing.T) {
+	f := newFixture(t, Options{})
+	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-101", "bad parameter")})
+	prefix := `{"properties":{"userData":"` + strings.Repeat("a", 2<<20) + `",`
+	bad := call{method: http.MethodPost, path: serversPath, body: prefix + `"cores":0}}`}
+	require.True(t, f.sent(bad))
+	assert.Equal(t, errclass.Terminal, f.backoffErr(bad).Class)
+	assert.True(t, f.sent(call{method: http.MethodPost, path: serversPath, body: prefix + `"cores":2}}`}),
+		"differs only after the first MiB")
+}

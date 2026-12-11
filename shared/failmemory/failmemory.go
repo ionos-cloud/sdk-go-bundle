@@ -869,13 +869,16 @@ func contractOf(req *http.Request) string {
 	return ""
 }
 
-// maxBodyBytes bounds how much of a request or response body is read.
+// maxBodyBytes bounds how much of a response body is read.
 const maxBodyBytes = 1 << 20
 
 // requestHash fingerprints what a Terminal failure is about: req's query
-// parameters, in canonical order, and its body. It returns "" if the body cannot
-// be read, which makes the failure block the whole operation.
+// parameters, in canonical order, and its whole body. It returns "" if the body
+// cannot be read again, which makes the failure block the whole operation.
 func requestHash(req *http.Request) string {
+	if req.GetBody == nil && req.Body != nil && req.Body != http.NoBody {
+		return ""
+	}
 	h := sha256.New()
 	_, _ = io.WriteString(h, req.URL.Query().Encode()) // sorted by key
 	h.Write([]byte{0})
@@ -886,7 +889,7 @@ func requestHash(req *http.Request) string {
 		}
 		if rc != nil {
 			defer func() { _ = rc.Close() }()
-			if _, err := io.Copy(h, io.LimitReader(rc, maxBodyBytes)); err != nil {
+			if _, err := io.Copy(h, rc); err != nil {
 				return ""
 			}
 		}
