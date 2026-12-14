@@ -242,14 +242,15 @@ type scope struct {
 	contract, vdc, operation string
 }
 
+// subKey identifies a remembered failure within its scope: the error code, and
+// for Terminal failures the request hash ("" otherwise).
 type subKey struct {
 	code, reqHash string
 }
 
+// entry is the failure state of one subKey.
 type entry struct {
 	class       errclass.Class
-	code        string
-	reqHash     string
 	failures    int
 	first, last time.Time
 	until       time.Time
@@ -450,18 +451,19 @@ func (m *Memory) lookup(sc scope, hash *string) (be *BackoffError, needHash bool
 	now := m.now()
 	var (
 		hit      *entry
+		hitKey   subKey
 		hitUntil time.Time
 		probe    []*entry
 	)
-	for _, e := range m.scopes[sc] {
+	for sk, e := range m.scopes[sc] {
 		if now.After(e.until.Add(m.forgetAfter)) {
 			continue // forgotten
 		}
-		if e.reqHash != "" {
+		if sk.reqHash != "" {
 			if hash == nil {
 				return nil, true
 			}
-			if e.reqHash != *hash {
+			if sk.reqHash != *hash {
 				continue
 			}
 		}
@@ -474,11 +476,11 @@ func (m *Memory) lookup(sc scope, hash *string) (be *BackoffError, needHash bool
 			continue
 		}
 		if hit == nil || until.After(hitUntil) {
-			hit, hitUntil = e, until
+			hit, hitKey, hitUntil = e, sk, until
 		}
 	}
 	if hit != nil {
-		return m.backoffError(sc, hit, hitUntil), false
+		return m.backoffError(sc, hitKey, hit, hitUntil), false
 	}
 	for _, e := range probe {
 		e.probeUntil = now.Add(e.until.Sub(e.last))
@@ -486,13 +488,13 @@ func (m *Memory) lookup(sc scope, hash *string) (be *BackoffError, needHash bool
 	return nil, false
 }
 
-// backoffError describes e, blocking calls until until. It must be called with
-// m.mu held.
-func (m *Memory) backoffError(sc scope, e *entry, until time.Time) *BackoffError {
+// backoffError describes the entry e of sk in sc, blocking calls until until.
+// It must be called with m.mu held.
+func (m *Memory) backoffError(sc scope, sk subKey, e *entry, until time.Time) *BackoffError {
 	return &BackoffError{
 		Operation:    sc.operation,
 		VDC:          sc.vdc,
-		Code:         e.code,
+		Code:         sk.code,
 		Class:        e.class,
 		Failures:     e.failures,
 		FirstFailure: e.first,
@@ -634,20 +636,19 @@ func (m *Memory) observeRequestStatus(req *http.Request, resp *http.Response) {
 	}
 }
 
-// notifyGiveUp calls OnGiveUp for each give-up. It must be called without
-// m.mu held.
-func (m *Memory) notifyGiveUp(gaveUp []*BackoffError) {
-	if m.onGiveUp == nil {
+// notifyGiveUp calls OnGiveUp with be, if be is not nil. It must be called
+// without m.mu held.
+func (m *Memory) notifyGiveUp(be *BackoffError) {
+	if be == nil || m.onGiveUp == nil {
 		return
 	}
-	for _, be := range gaveUp {
-		m.onGiveUp(be)
-	}
+	m.onGiveUp(be)
 }
 
 // record records a failure of sc and, if the memory has just given up on it,
-// returns the give-up for notifyGiveUp. It must be called with m.mu held.
-func (m *Memory) record(sc scope, hash string, cl errclass.Classification, status int, msg string) []*BackoffError {
+// returns the give-up for notifyGiveUp, or nil. Each call updates one entry, so
+// it gives up at most once. It must be called with m.mu held.
+func (m *Memory) record(sc scope, hash string, cl errclass.Classification, status int, msg string) *BackoffError {
 	now := m.now()
 	m.releaseLocked(sc) // the new window replaces any probe
 	sk := subKey{code: cl.Code, reqHash: hash}
@@ -666,7 +667,7 @@ func (m *Memory) record(sc scope, hash string, cl errclass.Classification, statu
 	}
 	wasGaveUp := e.gaveUp
 	e.failures++
-	e.class, e.code, e.reqHash = cl.Class, cl.Code, hash
+	e.class = cl.Class
 	e.last, e.status, e.message = now, status, truncate(msg, 512)
 
 	p := m.policies[cl.Class]
@@ -677,16 +678,16 @@ func (m *Memory) record(sc scope, hash string, cl errclass.Classification, statu
 	e.until = now.Add(d)
 	e.gaveUp = p.GiveUpAfter > 0 && now.Sub(e.first) >= p.GiveUpAfter
 
-	var gaveUp []*BackoffError
+	var gaveUp *BackoffError
 	switch {
 	case e.gaveUp && !wasGaveUp:
 		shared.LogDebug(" failmemory: giving up on %s: failing with %s since %s (%d failures); "+
 			"letting one call through every %s\n",
-			sc.operation, describeFailure(status, e.code, e.class), e.first.Format(time.RFC3339), e.failures, roundWait(d))
-		gaveUp = []*BackoffError{m.backoffError(sc, e, e.until)}
+			sc.operation, describeFailure(status, sk.code, e.class), e.first.Format(time.RFC3339), e.failures, roundWait(d))
+		gaveUp = m.backoffError(sc, sk, e, e.until)
 	case e.failures == 1:
 		shared.LogDebug(" failmemory: %s failed with %s, blocking repeats for %s\n",
-			sc.operation, describeFailure(status, e.code, e.class), roundWait(d))
+			sc.operation, describeFailure(status, sk.code, e.class), roundWait(d))
 	}
 
 	m.evict(now)
