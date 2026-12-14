@@ -213,13 +213,6 @@ func (c *Classifier) Rules() map[string]Rule {
 	return maps.Clone(c.rules)
 }
 
-func (c *Classifier) lookup(code string) (Rule, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	r, ok := c.rules[code]
-	return r, ok
-}
-
 // Classify classifies err. It is ClassifyResponse without a response, so the
 // Retry-After header is not available.
 func (c *Classifier) Classify(err error) Classification {
@@ -255,36 +248,34 @@ func (c *Classifier) ClassifyResponse(err error, resp *shared.APIResponse) Class
 		return Classification{Class: Retry, HTTPStatus: status, Source: SourceContext}
 	}
 
-	if status != 0 {
-		if cl, ok := classifyByStatus(status, resp); ok {
-			return cl
-		}
-	}
-
-	return Classification{Class: Retry, HTTPStatus: status, Source: SourceDefault}
+	return classifyByStatus(status, resp)
 }
 
+// classifyByCode returns the most severe rule matching one of err's codes; on a
+// tie the first code wins. The codes are extracted before locking, and the
+// rules are read under a single read lock so that one classification sees one
+// consistent set of rules even while Register runs concurrently.
 func (c *Classifier) classifyByCode(err error) (Classification, bool) {
-	var (
-		best  Classification
-		found bool
-	)
-	for _, code := range Codes(err) {
-		r, ok := c.lookup(code)
-		if !ok {
-			continue
-		}
-		if !found || r.Class > best.Class {
+	codes := Codes(err)
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	// Valid rules are never None (see Rule.validate), so best.Class != None
+	// means a rule matched.
+	var best Classification
+	for _, code := range codes {
+		if r, ok := c.rules[code]; ok && r.Class > best.Class {
 			best = Classification{Class: r.Class, Code: code, Source: SourceCode, Description: r.Description}
-			found = true
 		}
 	}
-	return best, found
+	return best, best.Class != None
 }
 
-// classifyByStatus classifies an HTTP status code. It returns false for status
-// codes it has no opinion on, which then fall through to the default.
-func classifyByStatus(status int, resp *shared.APIResponse) (Classification, bool) {
+// classifyByStatus classifies an HTTP status code. It is the last step of
+// ClassifyResponse: status codes it has no opinion on, including 0 (no status
+// at all), get the default classification, Retry with SourceDefault.
+func classifyByStatus(status int, resp *shared.APIResponse) Classification {
 	cl := Classification{HTTPStatus: status, Source: SourceHTTPStatus}
 	switch status {
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
@@ -300,9 +291,9 @@ func classifyByStatus(status int, resp *shared.APIResponse) (Classification, boo
 	default:
 		// 404 and 409 in particular depend on context (eventual consistency,
 		// a locked resource), so they are left to the default.
-		return Classification{}, false
+		return Classification{Class: Retry, HTTPStatus: status, Source: SourceDefault}
 	}
-	return cl, true
+	return cl
 }
 
 // RetryAfterHeader parses the Retry-After header of resp, which is either a

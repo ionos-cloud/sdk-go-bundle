@@ -153,6 +153,12 @@ func (f *fixture) sent(c call) bool {
 	return reached
 }
 
+// check is Memory.Check for a call whose outcome is not observed.
+func (f *fixture) check(req *http.Request) error {
+	_, err := f.mem.check(req)
+	return err
+}
+
 func (f *fixture) backoffErr(c call) *BackoffError {
 	f.t.Helper()
 	_, err := f.do(c)
@@ -349,13 +355,13 @@ func TestCheckHashesBodyOnlyWhenNeeded(t *testing.T) {
 		return req
 	}
 
-	require.NoError(t, f.mem.Check(newReq()))
+	require.NoError(t, f.check(newReq()))
 	assert.Zero(t, hashed, "nothing remembered: body not read")
 
 	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-101", "bad parameter")})
 	require.True(t, f.sent(createServer))
 	var be *BackoffError
-	require.ErrorAs(t, f.mem.Check(newReq()), &be)
+	require.ErrorAs(t, f.check(newReq()), &be)
 	assert.Equal(t, 1, hashed, "a body-scoped entry is open: body read once")
 }
 
@@ -666,7 +672,7 @@ func TestBlockedRequestReturnsBeforeTransport(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, host+serversPath, strings.NewReader(createServer.body))
 	require.NoError(t, err)
 	req.Header.Set("Authorization", "Bearer token-a")
-	err = f.mem.Check(req)
+	err = f.check(req)
 	var be *BackoffError
 	require.True(t, errors.As(err, &be))
 }
@@ -681,28 +687,33 @@ func TestOneProbePerWindow(t *testing.T) {
 	}
 	accepted := http.Header{"Location": {host + "/cloudapi/v6/requests/probe/status"}}
 	for name, tc := range map[string]struct {
-		outcome     func(f *fixture, probe *http.Request)
+		outcome     func(f *fixture, probe *http.Request, p probeID)
 		nextAllowed bool
 	}{
-		"in flight":     {func(*fixture, *http.Request) {}, false},
-		"lease ran out": {func(f *fixture, _ *http.Request) { f.clock.Advance(30 * time.Second) }, true},
-		"transport error": {func(f *fixture, probe *http.Request) {
-			f.mem.Observe(probe, nil, errors.New("connection reset"))
+		"in flight":     {func(*fixture, *http.Request, probeID) {}, false},
+		"lease ran out": {func(f *fixture, _ *http.Request, _ probeID) { f.clock.Advance(30 * time.Second) }, true},
+		"transport error": {func(f *fixture, probe *http.Request, p probeID) {
+			f.mem.observe(probe, p, nil, errors.New("connection reset"))
 		}, true},
-		"failure without a known code": {func(f *fixture, probe *http.Request) {
-			f.mem.Observe(probe, response(500, "{}", nil), nil)
+		"failure without a known code": {func(f *fixture, probe *http.Request, p probeID) {
+			f.mem.observe(probe, p, response(500, "{}", nil), nil)
 		}, true},
-		"not found": {func(f *fixture, probe *http.Request) {
-			f.mem.Observe(probe, response(404, "{}", nil), nil)
+		"not found": {func(f *fixture, probe *http.Request, p probeID) {
+			f.mem.observe(probe, p, response(404, "{}", nil), nil)
 		}, true},
-		"success": {func(f *fixture, probe *http.Request) {
-			f.mem.Observe(probe, response(201, "{}", nil), nil)
+		"success": {func(f *fixture, probe *http.Request, p probeID) {
+			f.mem.observe(probe, p, response(201, "{}", nil), nil)
 		}, true},
-		"accepted, request still running": {func(f *fixture, probe *http.Request) {
-			f.mem.Observe(probe, response(202, "{}", accepted), nil)
+		"accepted, request still running": {func(f *fixture, probe *http.Request, p probeID) {
+			f.mem.observe(probe, p, response(202, "{}", accepted), nil)
 		}, false},
-		"accepted, request DONE": {func(f *fixture, probe *http.Request) {
-			f.mem.Observe(probe, response(202, "{}", accepted), nil)
+		"accepted, request FAILED": {func(f *fixture, probe *http.Request, p probeID) {
+			f.mem.observe(probe, p, response(202, "{}", accepted), nil)
+			f.be.set(http.MethodGet, "/cloudapi/v6/requests/probe/status", reply{status: 200, body: statusBody("FAILED", "")})
+			require.True(t, f.sent(call{method: http.MethodGet, path: "/cloudapi/v6/requests/probe/status"}))
+		}, false},
+		"accepted, request DONE": {func(f *fixture, probe *http.Request, p probeID) {
+			f.mem.observe(probe, p, response(202, "{}", accepted), nil)
 			f.be.set(http.MethodGet, "/cloudapi/v6/requests/probe/status", reply{status: 200, body: statusBody("DONE", "")})
 			require.True(t, f.sent(call{method: http.MethodGet, path: "/cloudapi/v6/requests/probe/status"}))
 		}, true},
@@ -713,18 +724,93 @@ func TestOneProbePerWindow(t *testing.T) {
 			f.clock.Advance(f.backoffErr(createServer).Until.Sub(f.clock.Now()))
 
 			probe := f.request(createServer)
-			require.NoError(t, f.mem.Check(probe), "the first call after the window is the probe")
+			p, err := f.mem.check(probe)
+			require.NoError(t, err, "the first call after the window is the probe")
+			require.NotZero(t, p)
 			var be *BackoffError
-			require.ErrorAs(t, f.mem.Check(f.request(createServer)), &be, "others wait for the probe")
+			require.ErrorAs(t, f.check(f.request(createServer)), &be, "others wait for the probe")
 			assert.Equal(t, 30*time.Second, be.Until.Sub(f.clock.Now()), "for one window at most")
 
-			tc.outcome(f, probe)
-			next := f.mem.Check(f.request(createServer))
+			tc.outcome(f, probe, p)
+			next := f.check(f.request(createServer))
 			if tc.nextAllowed {
 				assert.NoError(t, next)
 			} else {
 				assert.ErrorAs(t, next, &be)
 			}
+		})
+	}
+}
+
+// TestOnlyTheProbeEndsItsLease checks that a recovery probe's lease is ended
+// only by the probe itself, not by the outcome of another call of the same
+// operation: a call that does not hold the lease (a different body, which the
+// probed entry does not match, possibly the probe of its own entry, or an
+// in-call retry attempt, which skips Check) must not let a second call through
+// while the probe is in flight.
+func TestOnlyTheProbeEndsItsLease(t *testing.T) {
+	response := func(status int, body string) *http.Response {
+		return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: http.Header{},
+			Body: io.NopCloser(strings.NewReader(body))}
+	}
+	otherBody := createServer
+	otherBody.body = `{"properties":{"name":"other"}}`
+	retryAttempt := createServer
+	retryAttempt.ctx = shared.WithRetryAttempt(context.Background(), 1)
+
+	rejected := reply{status: 422, body: errBody("VDC-5-101", "bad parameter")}
+	terminal := func(f *fixture) {
+		f.be.set(http.MethodPost, serversPath, rejected)
+		require.True(t, f.sent(createServer))
+	}
+	terminalBoth := func(f *fixture) {
+		terminal(f)
+		require.True(t, f.sent(otherBody))
+	}
+	capacity := func(f *fixture) { f.failAsync(createServer, http.StatusAccepted, noCapacity) }
+	notFound := func(f *fixture, other *http.Request, p probeID) { f.mem.observe(other, p, response(404, "{}"), nil) }
+	reset := func(f *fixture, other *http.Request, p probeID) {
+		f.mem.observe(other, p, nil, errors.New("connection reset"))
+	}
+
+	for name, tc := range map[string]struct {
+		fail       func(f *fixture)
+		other      call
+		otherProbe bool // whether the other call is the probe of an entry of its own
+		outcome    func(f *fixture, other *http.Request, p probeID)
+	}{
+		"terminal, other body not found":       {terminal, otherBody, false, notFound},
+		"terminal, other body transport error": {terminal, otherBody, false, reset},
+		"terminal, other body failure without a known code": {terminal, otherBody, false,
+			func(f *fixture, other *http.Request, p probeID) { f.mem.observe(other, p, response(500, "{}"), nil) }},
+		"terminal, other body rejected": {terminal, otherBody, false,
+			func(f *fixture, other *http.Request, p probeID) {
+				f.mem.observe(other, p, response(rejected.status, rejected.body), nil)
+			}},
+		"terminal, other body probing its own failure, not found": {terminalBoth, otherBody, true, notFound},
+		"capacity, in-call retry attempt transport error":         {capacity, retryAttempt, false, reset},
+		"capacity, in-call retry attempt not found":               {capacity, retryAttempt, false, notFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, Options{})
+			tc.fail(f)
+			f.clock.Advance(f.backoffErr(createServer).Until.Sub(f.clock.Now()))
+
+			p, err := f.mem.check(f.request(createServer))
+			require.NoError(t, err, "the first call after the window is the probe")
+			require.NotZero(t, p)
+			var be *BackoffError
+			require.ErrorAs(t, f.check(f.request(createServer)), &be, "others wait for the probe")
+
+			other := f.request(tc.other)
+			otherP, err := f.mem.check(other)
+			require.NoError(t, err, "the other call is let through: it does not match the probed entry, or skips Check")
+			require.Equal(t, tc.otherProbe, otherP != 0)
+			require.NotEqual(t, p, otherP)
+			tc.outcome(f, other, otherP)
+
+			assert.ErrorAs(t, f.check(f.request(createServer)), &be,
+				"the probe is still in flight, so the next call must still wait for it")
 		})
 	}
 }
