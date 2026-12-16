@@ -697,7 +697,6 @@ func (m *Memory) record(sc scope, probe probeID, hash string, cl errclass.Classi
 		entries[sk] = e
 	}
 	wasGaveUp := e.gaveUp
-	e.probeUntil, e.probe = time.Time{}, 0 // the new window replaces any probe of e
 	e.failures++
 	e.class = cl.Class
 	e.last, e.status, e.message = now, status, truncate(msg, 512)
