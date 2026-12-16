@@ -102,7 +102,6 @@
 package failmemory
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -112,13 +111,14 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/ionos-cloud/sdk-go-bundle/shared"
 	"github.com/ionos-cloud/sdk-go-bundle/shared/errclass"
+	"github.com/ionos-cloud/sdk-go-bundle/shared/internal/logtext"
+	"github.com/ionos-cloud/sdk-go-bundle/shared/internal/respbody"
 )
 
 // ContractHeader is the request header that selects the contract.
@@ -438,7 +438,7 @@ func (m *Memory) check(req *http.Request) (probeID, error) {
 		return probe, nil
 	}
 	shared.LogDebug(" failmemory: blocked %s: failed %d time(s) with %s, next attempt allowed in %s\n",
-		be.Operation, be.Failures, describeFailure(be.LastStatus, be.Code, be.Class), roundWait(be.Until.Sub(m.now())))
+		be.Operation, be.Failures, logtext.Failure(be.LastStatus, be.Code, be.Class), logtext.Wait(be.Until.Sub(m.now())))
 	if m.onBlock != nil {
 		m.onBlock(be)
 	}
@@ -716,11 +716,11 @@ func (m *Memory) record(sc scope, probe probeID, hash string, cl errclass.Classi
 	case e.gaveUp && !wasGaveUp:
 		shared.LogDebug(" failmemory: giving up on %s: failing with %s since %s (%d failures); "+
 			"letting one call through every %s\n",
-			sc.operation, describeFailure(status, sk.code, e.class), e.first.Format(time.RFC3339), e.failures, roundWait(d))
+			sc.operation, logtext.Failure(status, sk.code, e.class), e.first.Format(time.RFC3339), e.failures, logtext.Wait(d))
 		gaveUp = m.backoffError(sc, sk, e, e.until)
 	case e.failures == 1:
 		shared.LogDebug(" failmemory: %s failed with %s, blocking repeats for %s\n",
-			sc.operation, describeFailure(status, sk.code, e.class), roundWait(d))
+			sc.operation, logtext.Failure(status, sk.code, e.class), logtext.Wait(d))
 	}
 
 	m.evict(now)
@@ -921,28 +921,6 @@ func normalizePath(path string) (vdc, normalized string) {
 	return "", path
 }
 
-// describeFailure formats a failure for the log, e.g. "409 VDC-5-110
-// (ShortRetry)", or "FAILED VDC-5-601 (BackoffThenStop)" for an asynchronous
-// request that failed.
-func describeFailure(status int, code string, class errclass.Class) string {
-	s := strconv.Itoa(status)
-	if status < http.StatusBadRequest {
-		s = "FAILED"
-	}
-	if code != "" {
-		s += " " + code
-	}
-	return s + " (" + class.String() + ")"
-}
-
-// roundWait rounds d for the log.
-func roundWait(d time.Duration) time.Duration {
-	if d >= time.Second {
-		return d.Round(100 * time.Millisecond)
-	}
-	return d.Round(time.Millisecond)
-}
-
 // contractOf identifies the contract a request is made for, without keeping
 // any credential: the contract header if set, or a hash of the credentials.
 func contractOf(req *http.Request) string {
@@ -955,9 +933,6 @@ func contractOf(req *http.Request) string {
 	}
 	return ""
 }
-
-// maxBodyBytes bounds how much of a response body is read.
-const maxBodyBytes = 1 << 20
 
 // logUnidentified logs a Terminal failure that is not remembered because the
 // request that failed cannot be identified.
@@ -992,17 +967,9 @@ func requestHash(req *http.Request) string {
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
-// peekBody reads up to maxBodyBytes of resp's body and puts it back, so the
-// caller can still read the whole body.
+// peekBody is respbody.Peek, keeping what was read before a read error.
 func peekBody(resp *http.Response) []byte {
-	if resp.Body == nil || resp.Body == http.NoBody {
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
-	resp.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+	body, _ := respbody.Peek(resp)
 	return body
 }
 

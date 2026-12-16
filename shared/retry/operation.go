@@ -9,6 +9,7 @@ import (
 	"github.com/ionos-cloud/sdk-go-bundle/shared"
 	"github.com/ionos-cloud/sdk-go-bundle/shared/errclass"
 	"github.com/ionos-cloud/sdk-go-bundle/shared/failmemory"
+	"github.com/ionos-cloud/sdk-go-bundle/shared/internal/logtext"
 )
 
 // DefaultOperationMaxElapsed is the default OperationOptions.MaxElapsed. From
@@ -178,7 +179,7 @@ func Operation(ctx context.Context, op func(context.Context) error, opts Operati
 			oe := &OperationError{Reason: reason, Attempts: attempt, Elapsed: opNow().Sub(start),
 				Classification: cl, Err: err}
 			shared.LogDebug(" retry.Operation: stopped after %d attempt(s) in %s: %s; last error %s\n",
-				oe.Attempts, roundWait(oe.Elapsed), oe.Reason, describeClass(cl))
+				oe.Attempts, logtext.Wait(oe.Elapsed), oe.Reason, describeClass(cl))
 			return oe
 		}
 
@@ -219,7 +220,7 @@ func Operation(ctx context.Context, op func(context.Context) error, opts Operati
 			opts.OnRetry(RetryInfo{Attempt: attempt, Err: err, Classification: cl, Wait: wait})
 		}
 		shared.LogDebug(" retry.Operation: attempt %d failed with %s, waiting %s\n",
-			attempt, describeClass(cl), roundWait(wait))
+			attempt, describeClass(cl), logtext.Wait(wait))
 		if opSleep(ctx, wait) != nil {
 			return stop(StopContext)
 		}
