@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,6 +20,7 @@ import (
 	boff "github.com/cenkalti/backoff/v5"
 
 	"github.com/ionos-cloud/sdk-go-bundle/shared"
+	"github.com/ionos-cloud/sdk-go-bundle/shared/internal/respbody"
 	"github.com/ionos-cloud/sdk-go-bundle/shared/retry"
 )
 
@@ -228,10 +228,7 @@ func (t *RoundTripper) orderedRoundTrip(req *http.Request, order serverOrder) (*
 		}
 
 		shared.LogDebug("[Failover] attempt=%d, status=%d triggers failover to next server", attempt, resp.StatusCode)
-		if resp.Body != nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-		}
+		respbody.Drain(resp)
 		// Don't sleep if this was the last attempt
 		if attempt < totalAttempts-1 {
 			retry.BackOff(req.Context(), bo.NextBackOff())

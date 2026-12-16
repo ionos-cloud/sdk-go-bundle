@@ -139,6 +139,9 @@ type Configuration struct {
 	WaitTime           time.Duration                   `json:"waitTime,omitempty"`
 	MaxWaitTime        time.Duration                   `json:"maxWaitTime,omitempty"`
 	PollInterval       time.Duration                   `json:"pollInterval,omitempty"`
+	// RetryBudget limits in-call retries across all calls using this
+	// configuration. Set by the constructors; nil allows every retry.
+	RetryBudget *RetryBudget `json:"-"`
 
 	Middleware          MiddlewareFunction          `json:"-"`
 	MiddlewareWithError MiddlewareFunctionWithError `json:"-"`
@@ -159,6 +162,7 @@ func NewConfiguration(username, password, token, hostUrl string) *Configuration 
 		MaxWaitTime:        defaultMaxWaitTime,
 		PollInterval:       defaultPollInterval,
 		WaitTime:           defaultWaitTime,
+		RetryBudget:        NewDefaultRetryBudget(),
 		Servers:            ServerConfigurations{},
 		OperationServers:   map[string]ServerConfigurations{},
 	}
@@ -208,6 +212,7 @@ func NewConfigurationFromOptions(clientOptions ClientOptions) *Configuration {
 		MaxRetries:         DefaultMaxRetries,
 		MaxWaitTime:        defaultMaxWaitTime,
 		WaitTime:           defaultWaitTime,
+		RetryBudget:        NewDefaultRetryBudget(),
 		Servers:            ServerConfigurations{},
 		OperationServers:   map[string]ServerConfigurations{},
 		HTTPClient:         http.DefaultClient,
