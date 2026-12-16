@@ -343,6 +343,70 @@ func TestTerminalFailureIsScopedToTheBody(t *testing.T) {
 	assert.True(t, f.sent(other), "a different request is not blocked by a rejected one")
 }
 
+// TestSuccessKeepsOtherRequestsTerminalFailures checks that a successful
+// request clears what it disproves (failures of the target, and its own
+// rejection) but not the rejection of a different request, nor the lease of a
+// probe of that rejection.
+func TestSuccessKeepsOtherRequestsTerminalFailures(t *testing.T) {
+	rejected := reply{status: 422, body: errBody("VDC-5-101", "bad parameter")}
+	fixed := createServer
+	fixed.body = `{"properties":{"name":"fixed"}}`
+	succeed := map[string]func(f *fixture, c call){
+		"synchronous": func(f *fixture, c call) {
+			f.be.set(c.method, c.path, reply{status: http.StatusCreated, body: "{}"})
+			require.True(t, f.sent(c))
+		},
+		"asynchronous DONE": func(f *fixture, c call) { f.doneAsync(c, http.StatusAccepted) },
+	}
+	for name, succeed := range succeed {
+		t.Run(name, func(t *testing.T) {
+			t.Run("other body, inside the window", func(t *testing.T) {
+				f := newFixture(t, Options{})
+				f.be.set(http.MethodPost, serversPath, rejected)
+				require.True(t, f.sent(createServer))
+
+				succeed(f, fixed)
+				be := f.backoffErr(createServer)
+				assert.Equal(t, 1, be.Failures, "the rejection is kept, with its count")
+			})
+			t.Run("other body, while the rejection's probe is in flight", func(t *testing.T) {
+				f := newFixture(t, Options{})
+				f.be.set(http.MethodPost, serversPath, rejected)
+				require.True(t, f.sent(createServer))
+				f.clock.Advance(f.backoffErr(createServer).Until.Sub(f.clock.Now()))
+				p, err := f.mem.check(f.request(createServer))
+				require.NoError(t, err)
+				require.NotZero(t, p)
+
+				succeed(f, fixed)
+				var be *BackoffError
+				assert.ErrorAs(t, f.check(f.request(createServer)), &be, "the probe is still in flight")
+			})
+			t.Run("same body", func(t *testing.T) {
+				f := newFixture(t, Options{})
+				f.be.set(http.MethodPost, serversPath, rejected)
+				require.True(t, f.sent(createServer))
+				f.clock.Advance(f.backoffErr(createServer).Until.Sub(f.clock.Now()))
+
+				succeed(f, createServer)
+				assert.Equal(t, 0, f.mem.Len())
+			})
+			t.Run("other body clears failures of the target", func(t *testing.T) {
+				f := newFixture(t, Options{})
+				f.be.set(http.MethodPost, serversPath, rejected)
+				require.True(t, f.sent(createServer))
+				f.failAsync(fixed, http.StatusAccepted, noCapacity)
+				require.Equal(t, 2, f.mem.Len())
+				f.clock.Advance(f.backoffErr(fixed).Until.Sub(f.clock.Now()))
+
+				succeed(f, fixed)
+				assert.Equal(t, 1, f.mem.Len(), "only the rejection of the other body is left")
+				assert.Equal(t, "VDC-5-101", f.backoffErr(createServer).Code)
+			})
+		})
+	}
+}
+
 func TestCheckHashesBodyOnlyWhenNeeded(t *testing.T) {
 	f := newFixture(t, Options{})
 	hashed := 0
@@ -357,6 +421,16 @@ func TestCheckHashesBodyOnlyWhenNeeded(t *testing.T) {
 
 	require.NoError(t, f.check(newReq()))
 	assert.Zero(t, hashed, "nothing remembered: body not read")
+
+	f.failAsync(createServer, http.StatusAccepted, noCapacity)
+	f.clock.Advance(f.backoffErr(createServer).Until.Sub(f.clock.Now()))
+	f.be.set(http.MethodPost, serversPath, reply{status: http.StatusCreated, body: "{}"})
+	hashed = 0
+	resp, err := f.client.Do(newReq())
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Zero(t, hashed, "a success with no body-scoped entry open: body not read")
+	require.Equal(t, 0, f.mem.Len())
 
 	f.be.set(http.MethodPost, serversPath, reply{status: 422, body: errBody("VDC-5-101", "bad parameter")})
 	require.True(t, f.sent(createServer))

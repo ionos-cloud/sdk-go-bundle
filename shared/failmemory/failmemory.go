@@ -47,8 +47,8 @@
 // /requests/{id}/status, the memory links that request ID to the call. When a
 // later poll of that status reports FAILED, the failure is remembered for the
 // original call, so re-sending it is throttled. Polling the same request again
-// does not count the failure twice. DONE clears the original call's entries,
-// even after FAILED: a request seen FAILED can still end DONE. Polls themselves are never blocked: their answer
+// does not count the failure twice. DONE clears the entries the original call's
+// success disproves (see Backoff window), even after FAILED: a request seen FAILED can still end DONE. Polls themselves are never blocked: their answer
 // is cheap and does not change, and a caller re-reading it should see the real
 // status. A FAILED request whose call is unknown (sent by another process, or
 // its link evicted) is not remembered.
@@ -64,9 +64,12 @@
 // d = min(Policy.Max, Policy.Base*2^(n-1)), never longer than
 // Options.MaxWindow (15 minutes by default). A Retry-After header longer than
 // that window extends it, up to MaxWindow. A successful call on the same
-// (contract, VDC, operation) clears its entries, except an accepted
-// asynchronous one, whose entries are cleared when its request reaches DONE
-// (see above). After Policy.GiveUpAfter of
+// (contract, VDC, operation) clears the entries it disproves: every entry about
+// the target, whatever its body, and the Terminal entry of the same query and
+// body. Terminal entries of other requests are kept, since a request that
+// succeeds says nothing about a different one that was rejected. An accepted
+// asynchronous call clears them only when its request reaches DONE (see
+// above). After Policy.GiveUpAfter of
 // consecutive failures the BackoffError reports GaveUp and errclass.Terminal;
 // the memory still lets one call through per window so recovery is noticed.
 //
@@ -536,7 +539,8 @@ func (m *Memory) backoffError(sc scope, sk subKey, e *entry, until time.Time) *B
 // req. resp's body is left readable.
 //
 // If req is the recovery probe of a remembered failure (see lookup), every
-// outcome ends its lease: a success clears the operation, a remembered failure
+// outcome ends its lease: a success clears the entries it probed (see
+// succeeded), a remembered failure
 // starts a new window, and anything else (a transport error, a 404, a failure
 // without a known code) releases the lease so the next call is let through.
 // The exception is a call accepted as an asynchronous request: its lease lasts
@@ -565,9 +569,7 @@ func (m *Memory) observe(req *http.Request, probe probeID, resp *http.Response, 
 		}
 		sc := scopeOf(req)
 		if id == "" {
-			m.mu.Lock()
-			m.clear(sc)
-			m.mu.Unlock()
+			m.succeeded(sc, req)
 			return
 		}
 		// Accepted, not done: keep counting until the request reaches DONE.
@@ -624,7 +626,7 @@ func (m *Memory) observeRequestStatus(req *http.Request, resp *http.Response) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if o, ok := m.origin(id); ok {
-			m.clear(o.scope)
+			m.clearSucceeded(o.scope, &o.reqHash)
 			delete(m.requests, id)
 		}
 	case "FAILED":
@@ -748,12 +750,47 @@ func (m *Memory) releaseLocked(sc scope, probe probeID) {
 	}
 }
 
-// clear must be called with m.mu held.
-func (m *Memory) clear(sc scope) {
-	if entries, ok := m.scopes[sc]; ok {
-		m.entries -= len(entries)
+// succeeded clears the entries of sc that req, which has just succeeded,
+// disproves (see clearSucceeded), hashing req only when an entry depends on it.
+func (m *Memory) succeeded(sc scope, req *http.Request) {
+	m.mu.Lock()
+	needHash := m.clearSucceeded(sc, nil)
+	m.mu.Unlock()
+	if !needHash {
+		return
+	}
+	// Hash the request only when an entry depends on it, and outside the lock.
+	hash := requestHash(req)
+	m.mu.Lock()
+	m.clearSucceeded(sc, &hash)
+	m.mu.Unlock()
+}
+
+// clearSucceeded clears the entries of sc that a successful call with request
+// hash *hash disproves: every entry about the target (no request hash) and the
+// Terminal entry of the same request. Terminal entries of other requests are
+// kept, with any lease on them: a request that succeeds says nothing about a
+// different one that was rejected. If hash is nil and sc has a Terminal entry,
+// it clears nothing and reports needHash. It must be called with m.mu held.
+func (m *Memory) clearSucceeded(sc scope, hash *string) (needHash bool) {
+	entries := m.scopes[sc]
+	if hash == nil {
+		for sk := range entries {
+			if sk.reqHash != "" {
+				return true
+			}
+		}
+	}
+	for sk := range entries {
+		if sk.reqHash == "" || sk.reqHash == *hash {
+			delete(entries, sk)
+			m.entries--
+		}
+	}
+	if len(entries) == 0 {
 		delete(m.scopes, sc)
 	}
+	return false
 }
 
 // origin returns the call that created request id, unless it is unknown or
